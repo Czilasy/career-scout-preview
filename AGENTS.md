@@ -64,7 +64,8 @@
 - 提交、推送、打包、发布、删旧产物等收口任务默认只运行：`uv run python -m unittest tests.test_repo_hygiene`、hooks、`git diff --check`、`git status`、`scripts/release_check.ps1`（若已生成）。
 - 收口任务默认不跑全量后端测试、全量前端测试或额外 `npm run build`；只有用户明确要求“全量/全部测试/完整验证”时才执行。
 - 命令意图映射：
-  - “提交push” = commit + push；不含创建 Release、推 tag、上传资产。
+  - “提交push” = commit + push；若所在主题分支已并入 main，随本次收口一并删除该分支并清理相关临时工作树；不含创建 Release、推 tag、上传资产。
+  - “并入/合并/合入 main” = commit + 并入 main + push + 删除已并入的主题分支（本地与远端同名分支）+ 清理相关临时工作树；不含创建 Release、推 tag、上传资产。
   - “构建/打包” = 构建本地 EXE/DMG 与 SHA256；不含 GitHub Release。
   - “删旧版/删除旧构建” = 只删除 `.release/` 内非当前版本产物；不删除源码、历史记录或 `.release` 目录本身。
   - “发布/上传/推 tag/创建 Release” = 外部发布动作，必须单独明确授权。
