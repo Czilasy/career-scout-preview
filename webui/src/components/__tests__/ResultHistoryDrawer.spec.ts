@@ -671,12 +671,96 @@ describe("ResultHistoryDrawer", () => {
     expect(wrapper.emitted("confirm-delete-flow")?.[0]).toEqual([flow]);
 
     await wrapper.setProps({ flowDeleteTarget: flow });
-    expect(wrapper.find('[data-testid="history-flow-delete-confirm"]').exists()).toBe(true);
+    const confirm = wrapper.get('[data-testid="history-flow-delete-confirm"]');
+    // 与平台轮次同款磨砂确认层：覆盖整张卡片表达删除范围，不写「两个平台都会删」这类警告句。
+    expect(confirm.classes()).toContain("history-delete-confirm");
+    expect(confirm.text()).toContain("确认删除");
+    expect(confirm.text()).not.toContain("两个平台");
     await wrapper.get('[data-testid="history-flow-delete-confirm-no"]').trigger("click");
     expect(wrapper.emitted("cancel-delete")).toHaveLength(1);
 
     await wrapper.get('[data-testid="history-flow-delete-confirm-yes"]').trigger("click");
     expect(wrapper.emitted("delete-flow")?.[0]).toEqual([flow]);
+  });
+
+  // 聚合卡里的平台轨道删除：磨砂层覆盖该轨，行内容原样留在层后（磨砂才有可糊的东西），
+  // 轨道高度不随确认变化；确认期间该轨的动作入口让位，行不再可点开。
+  it("overlays the platform track with glass while keeping the row underneath", async () => {
+    const flow: FlowHistoryItem = {
+      flow_id: "flow-track-glass",
+      profile_id: "profile-flow",
+      selection: "all",
+      status: "done",
+      created_at: "2026-10-01 10:00:00",
+      updated_at: "2026-10-01 10:05:00",
+      legacy: false,
+      tracks: [
+        { id: "track-b", platform: "boss", status: "done", result_run_id: "boss-result", scrape_run_id: "boss-scrape",
+          jobs: [{ job_id: "b1" }], screened_count: 1, can_delete: true },
+        { id: "track-z", platform: "zhilian", status: "done", result_run_id: "zhilian-result",
+          jobs: [{ job_id: "z1" }], screened_count: 1, can_delete: true },
+      ],
+    };
+    const wrapper = await mountDrawer({
+      items: [
+        item({ run_id: "boss-result", platform: "boss", scrape_task_id: "boss-scrape" }),
+        item({ run_id: "zhilian-result", platform: "zhilian" }),
+      ],
+      flowItems: [flow],
+      deleteTarget: { run_id: "boss-result", platform: "boss" } as HistoryRoundItem,
+    });
+
+    const track = wrapper.get('[data-testid="history-flow-track"][data-platform="boss"]');
+    expect(track.find('[data-testid="history-delete-confirm"]').classes()).toContain("history-delete-confirm");
+    // 行与统计留在磨砂层后，面板尺寸与内容都不变。
+    const row = track.get(".history-round-row");
+    expect(row.find('[data-testid="history-round-meta"]').exists()).toBe(true);
+    expect(row.text()).toContain("匹配");
+    // 该轨动作入口让位，行在确认期间不可点开。
+    expect(track.find('[data-testid="history-delete-trigger"]').exists()).toBe(false);
+    expect(row.attributes("role")).toBeUndefined();
+    expect(row.attributes("tabindex")).toBeUndefined();
+    await row.trigger("click");
+    expect(wrapper.emitted("open-round")).toBeUndefined();
+
+    // 另一条轨道不受影响。
+    const other = wrapper.get('[data-testid="history-flow-track"][data-platform="zhilian"]');
+    expect(other.find('[data-testid="history-delete-confirm"]').exists()).toBe(false);
+    expect(other.find('[data-testid="history-delete-trigger"]').exists()).toBe(true);
+  });
+
+  // 整条流程确认期间：轨道内容留在磨砂层后，轨道自己的动作与开轮入口一起让位，
+  // 避免用户在确认范围外误触。
+  it("keeps track rows inert while the whole-flow confirm covers the card", async () => {
+    const flow: FlowHistoryItem = {
+      flow_id: "flow-cover",
+      profile_id: "profile-flow",
+      selection: "all",
+      status: "done",
+      created_at: "2026-10-01 10:00:00",
+      updated_at: "2026-10-01 10:05:00",
+      legacy: false,
+      tracks: [
+        { id: "track-b", platform: "boss", status: "done", result_run_id: "boss-result", scrape_run_id: "boss-scrape",
+          jobs: [{ job_id: "b1" }], screened_count: 1, can_delete: true },
+        { id: "track-z", platform: "zhilian", status: "done", result_run_id: "zhilian-result",
+          jobs: [{ job_id: "z1" }], screened_count: 1, can_delete: true },
+      ],
+    };
+    const wrapper = await mountDrawer({ items: [], flowItems: [flow] });
+    await wrapper.get('[data-testid="history-flow-delete-trigger"]').trigger("click");
+    await wrapper.setProps({ flowDeleteTarget: flow });
+
+    const track = wrapper.get('[data-testid="history-flow-track"][data-platform="boss"]');
+    expect(track.find('[data-testid="history-delete-trigger"]').exists()).toBe(false);
+    expect(track.find('[data-testid="history-log-trigger"]').exists()).toBe(false);
+    const row = track.get(".history-round-row");
+    expect(row.attributes("role")).toBeUndefined();
+    await row.trigger("click");
+    expect(wrapper.emitted("open-round")).toBeUndefined();
+    // 表头删除按钮留在原位（只停用），卡片布局不因确认层出现而位移。
+    const headDelete = wrapper.get('[data-testid="history-flow-delete-trigger"]');
+    expect(headDelete.attributes("disabled")).toBeDefined();
   });
 
   it("keeps the aggregate flow delete disabled when one track is blocked", async () => {

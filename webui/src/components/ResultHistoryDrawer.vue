@@ -115,6 +115,24 @@ function flowTrackDeleteId(track: FlowHistoryTrack): string {
   return flowTrackRunId(track) || String(track.id || "");
 }
 
+/**
+ * 整条流程删除确认是否显示：磨砂确认层覆盖整张流程卡片，覆盖范围即删除范围，
+ * 不再用横幅文字描述范围。确认层只在聚合页出现，其余页签不进入「确认中」状态，
+ * 否则切走页签后轨道动作会被误锁住而无处取消。
+ */
+function flowDeleteConfirming(flow: FlowHistoryItem): boolean {
+  return activePlatform.value === "aggregate"
+    && Boolean(props.flowDeleteTarget && props.flowDeleteTarget.flow_id === flow.flow_id);
+}
+
+/**
+ * 平台轨道删除确认是否显示：磨砂确认层覆盖整条轨道，行内容原样留在磨砂后面，
+ * 面板高度不随确认变化。
+ */
+function trackDeleteConfirming(track: FlowHistoryTrack): boolean {
+  return Boolean(props.deleteTarget && props.deleteTarget.run_id === flowTrackDeleteId(track));
+}
+
 function historyDeleteBlocked(status: unknown): boolean {
   return ["queued", "running", "paused"].includes(String(status || ""));
 }
@@ -391,7 +409,7 @@ function onRoundRowKeydown(event: KeyboardEvent, item: HistoryRoundItem): void {
                   <button
                     class="icon-button history-flow-delete"
                     type="button"
-                    :disabled="deleting || !flowDeleteAllowed(flow)"
+                    :disabled="deleting || flowDeleteConfirming(flow) || !flowDeleteAllowed(flow)"
                     :title="flowDeleteTitle(flow)"
                     aria-label="删除整条流程"
                     data-testid="history-flow-delete-trigger"
@@ -400,36 +418,38 @@ function onRoundRowKeydown(event: KeyboardEvent, item: HistoryRoundItem): void {
                     <Trash2 :size="16" aria-hidden="true" />
                   </button>
                 </header>
-                <div
-                  v-if="flowDeleteTarget && flowDeleteTarget.flow_id === flow.flow_id"
-                  class="history-flow-delete-confirm"
-                  data-testid="history-flow-delete-confirm"
-                  @click.stop
-                >
-                  <span class="history-delete-title">删除整条流程？两个平台的轮次都会一起删除</span>
-                  <span class="history-delete-actions">
-                    <button
-                      class="icon-button history-delete-action history-delete-yes"
-                      type="button"
-                      :disabled="deleting"
-                      aria-label="确认删除整条流程"
-                      data-testid="history-flow-delete-confirm-yes"
-                      @click.stop="emit('delete-flow', flow)"
-                    >
-                      <LoaderCircle v-if="deleting" class="spin" :size="18" aria-hidden="true" />
-                      <Check v-else :size="18" aria-hidden="true" />
-                    </button>
-                    <button
-                      class="icon-button history-delete-action history-delete-no"
-                      type="button"
-                      aria-label="取消删除"
-                      data-testid="history-flow-delete-confirm-no"
-                      @click.stop="emit('cancel-delete')"
-                    >
-                      <X :size="18" aria-hidden="true" />
-                    </button>
-                  </span>
-                </div>
+                <Transition name="delete-confirm">
+                  <div
+                    v-if="flowDeleteConfirming(flow)"
+                    class="history-delete-confirm"
+                    data-testid="history-flow-delete-confirm"
+                    @click.stop
+                  >
+                    <span class="history-delete-title">确认删除</span>
+                    <span class="history-delete-actions">
+                      <button
+                        class="icon-button history-delete-action history-delete-yes"
+                        type="button"
+                        :disabled="deleting"
+                        aria-label="确认删除整条流程"
+                        data-testid="history-flow-delete-confirm-yes"
+                        @click.stop="emit('delete-flow', flow)"
+                      >
+                        <LoaderCircle v-if="deleting" class="spin" :size="18" aria-hidden="true" />
+                        <Check v-else :size="18" aria-hidden="true" />
+                      </button>
+                      <button
+                        class="icon-button history-delete-action history-delete-no"
+                        type="button"
+                        aria-label="取消删除"
+                        data-testid="history-flow-delete-confirm-no"
+                        @click.stop="emit('cancel-delete')"
+                      >
+                        <X :size="18" aria-hidden="true" />
+                      </button>
+                    </span>
+                  </div>
+                </Transition>
                 <div
                   v-for="track in flow.tracks"
                   :key="`${flow.flow_id}-${track.platform}`"
@@ -437,9 +457,67 @@ function onRoundRowKeydown(event: KeyboardEvent, item: HistoryRoundItem): void {
                   data-testid="history-flow-track"
                   :data-platform="track.platform"
                 >
+                  <div
+                    :class="['history-round-row', { 'history-flow-track-line': activePlatform === 'aggregate', 'history-flow-track-line--static': !flowTrackRunId(track), 'history-round-row--confirming': trackDeleteConfirming(track) }]"
+                    :data-testid="activePlatform !== 'aggregate' ? 'history-round-row' : undefined"
+                    :data-run-id="flowTrackRunId(track) || undefined"
+                    :role="flowTrackRunId(track) && !trackDeleteConfirming(track) && !flowDeleteConfirming(flow) ? 'button' : undefined"
+                    :tabindex="flowTrackRunId(track) && !trackDeleteConfirming(track) && !flowDeleteConfirming(flow) ? 0 : undefined"
+                    @click="flowTrackRunId(track) && !trackDeleteConfirming(track) && !flowDeleteConfirming(flow) && emit('open-round', flowTrackRunId(track))"
+                    @keydown="flowTrackRunId(track) && !trackDeleteConfirming(track) && !flowDeleteConfirming(flow) && onRoundRowKeydown($event, flowRoundItem(track))"
+                  >
+                    <span v-if="activePlatform === 'aggregate'" class="history-round-head history-flow-platform">{{ platformLabel(track.platform) }}</span>
+                    <span v-else class="history-round-head">
+                      <span class="history-round-time">{{ formatHistoryTime(flowTrackHistoryItem(track)?.finished_at || flowTrackHistoryItem(track)?.created_at || flow.updated_at || flow.created_at) || "时间未知" }}</span>
+                      <span v-if="flowTrackHistoryItem(track)?.is_latest" class="history-latest-badge" data-testid="history-latest-badge">最新</span>
+                    </span>
+                    <span class="history-round-status" data-testid="history-flow-track-status">{{ flowTrackStatus(track) }}</span>
+                    <span class="history-round-total" data-testid="history-round-total">
+                      共 {{ flowTrackHistoryItem(track)?.total_scraped ?? flowTrackJobCount(track) }} 个岗位
+                    </span>
+                    <span v-if="flowTrackHistoryItem(track)" class="history-round-meta" data-testid="history-round-meta">
+                      <span v-for="part in countParts(flowRoundItem(track))" :key="part.label" class="history-metric" :data-tone="part.tone">
+                        <span class="history-metric-dot" aria-hidden="true"></span>
+                        <span>{{ part.label }} {{ part.value }}</span>
+                      </span>
+                    </span>
+                    <span v-if="flowTrackHistoryItem(track)?.keyword_summary" class="history-round-keyword">
+                      {{ flowTrackHistoryItem(track)?.keyword_summary }}
+                    </span>
+                    <span v-if="track.message" class="history-flow-track-message">{{ track.message }}</span>
+                    <!-- 详情认结果轮，日志认抓取任务，删除认持久轮次或轨道身份。 -->
+                    <span
+                      v-if="(track.scrape_run_id || flowTrackDeleteId(track)) && !trackDeleteConfirming(track) && !flowDeleteConfirming(flow)"
+                      :class="['history-row-actions', { 'history-flow-track-actions': activePlatform === 'aggregate' }]"
+                      @click.stop
+                    >
+                      <button
+                        v-if="track.scrape_run_id"
+                        class="icon-button history-log"
+                        type="button"
+                        :aria-label="`查看 ${platformLabel(track.platform)} 该轮运行日志`"
+                        data-testid="history-log-trigger"
+                        @click="emit('view-log', flowRoundItem(track))"
+                      >
+                        <ScrollText :size="16" aria-hidden="true" />
+                      </button>
+                      <button
+                        v-if="flowTrackDeleteId(track)"
+                        class="icon-button history-delete"
+                        type="button"
+                        :disabled="deleting || !flowTrackDeleteAllowed(track)"
+                        :title="flowTrackDeleteTitle(track)"
+                        :aria-label="`删除 ${platformLabel(track.platform)} 该轮次`"
+                        data-testid="history-delete-trigger"
+                        @click="emit('confirm-delete', flowRoundItem(track))"
+                      >
+                        <Trash2 :size="16" aria-hidden="true" />
+                      </button>
+                    </span>
+                  </div>
                   <Transition name="delete-confirm">
                     <div
-                      v-if="deleteTarget && deleteTarget.run_id === flowTrackDeleteId(track)"
+                      v-if="trackDeleteConfirming(track)"
                       class="history-delete-confirm"
                       data-testid="history-delete-confirm"
                       @click.stop
@@ -465,65 +543,6 @@ function onRoundRowKeydown(event: KeyboardEvent, item: HistoryRoundItem): void {
                           @click.stop="emit('cancel-delete')"
                         >
                           <X :size="18" aria-hidden="true" />
-                        </button>
-                      </span>
-                    </div>
-                    <div
-                      v-else
-                      :class="['history-round-row', { 'history-flow-track-line': activePlatform === 'aggregate', 'history-flow-track-line--static': !flowTrackRunId(track) }]"
-                      :data-testid="activePlatform !== 'aggregate' ? 'history-round-row' : undefined"
-                      :data-run-id="flowTrackRunId(track) || undefined"
-                      :role="flowTrackRunId(track) ? 'button' : undefined"
-                      :tabindex="flowTrackRunId(track) ? 0 : undefined"
-                      @click="flowTrackRunId(track) && emit('open-round', flowTrackRunId(track))"
-                      @keydown="flowTrackRunId(track) && onRoundRowKeydown($event, flowRoundItem(track))"
-                    >
-                      <span v-if="activePlatform === 'aggregate'" class="history-round-head history-flow-platform">{{ platformLabel(track.platform) }}</span>
-                      <span v-else class="history-round-head">
-                        <span class="history-round-time">{{ formatHistoryTime(flowTrackHistoryItem(track)?.finished_at || flowTrackHistoryItem(track)?.created_at || flow.updated_at || flow.created_at) || "时间未知" }}</span>
-                        <span v-if="flowTrackHistoryItem(track)?.is_latest" class="history-latest-badge" data-testid="history-latest-badge">最新</span>
-                      </span>
-                      <span class="history-round-status" data-testid="history-flow-track-status">{{ flowTrackStatus(track) }}</span>
-                      <span class="history-round-total" data-testid="history-round-total">
-                        共 {{ flowTrackHistoryItem(track)?.total_scraped ?? flowTrackJobCount(track) }} 个岗位
-                      </span>
-                      <span v-if="flowTrackHistoryItem(track)" class="history-round-meta" data-testid="history-round-meta">
-                        <span v-for="part in countParts(flowRoundItem(track))" :key="part.label" class="history-metric" :data-tone="part.tone">
-                          <span class="history-metric-dot" aria-hidden="true"></span>
-                          <span>{{ part.label }} {{ part.value }}</span>
-                        </span>
-                      </span>
-                      <span v-if="flowTrackHistoryItem(track)?.keyword_summary" class="history-round-keyword">
-                        {{ flowTrackHistoryItem(track)?.keyword_summary }}
-                      </span>
-                      <span v-if="track.message" class="history-flow-track-message">{{ track.message }}</span>
-                      <!-- 详情认结果轮，日志认抓取任务，删除认持久轮次或轨道身份。 -->
-                      <span
-                        v-if="track.scrape_run_id || flowTrackDeleteId(track)"
-                        :class="['history-row-actions', { 'history-flow-track-actions': activePlatform === 'aggregate' }]"
-                        @click.stop
-                      >
-                        <button
-                          v-if="track.scrape_run_id"
-                          class="icon-button history-log"
-                          type="button"
-                          :aria-label="`查看 ${platformLabel(track.platform)} 该轮运行日志`"
-                          data-testid="history-log-trigger"
-                          @click="emit('view-log', flowRoundItem(track))"
-                        >
-                          <ScrollText :size="16" aria-hidden="true" />
-                        </button>
-                        <button
-                          v-if="flowTrackDeleteId(track)"
-                          class="icon-button history-delete"
-                          type="button"
-                          :disabled="deleting || !flowTrackDeleteAllowed(track)"
-                          :title="flowTrackDeleteTitle(track)"
-                          :aria-label="`删除 ${platformLabel(track.platform)} 该轮次`"
-                          data-testid="history-delete-trigger"
-                          @click="emit('confirm-delete', flowRoundItem(track))"
-                        >
-                          <Trash2 :size="16" aria-hidden="true" />
                         </button>
                       </span>
                     </div>
@@ -798,6 +817,7 @@ function onRoundRowKeydown(event: KeyboardEvent, item: HistoryRoundItem): void {
 }
 
 .history-flow-card {
+  position: relative;
   display: grid;
   gap: 0;
   margin: 0 0 10px;
@@ -831,18 +851,6 @@ function onRoundRowKeydown(event: KeyboardEvent, item: HistoryRoundItem): void {
   grid-column: 3;
   grid-row: 1 / span 2;
   align-self: center;
-}
-
-.history-flow-delete-confirm {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  margin: 0 0 8px;
-  padding: 8px 10px;
-  border: 1px solid var(--hair);
-  border-radius: 8px;
-  background: color-mix(in srgb, var(--panel) 78%, transparent);
 }
 
 .history-flow-track {
@@ -907,7 +915,7 @@ function onRoundRowKeydown(event: KeyboardEvent, item: HistoryRoundItem): void {
 
 .history-round-row.history-flow-track-line {
   margin: 0;
-  padding: 10px 80px 12px 0;
+  padding: 10px 42px 12px 0;
   border: 0;
   border-radius: 0;
   background: transparent;
@@ -1012,6 +1020,8 @@ function onRoundRowKeydown(event: KeyboardEvent, item: HistoryRoundItem): void {
   min-height: 34px;
 }
 
+/* 磨砂确认层覆盖范围 = 本次删除范围：平铺行覆盖该行、聚合平台轨覆盖该轨、
+   整条流程覆盖整张卡片；层后内容保留（磨砂才有可糊的东西），面板尺寸不变。 */
 .history-delete-confirm {
   position: absolute;
   inset: 0;
