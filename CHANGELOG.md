@@ -2,6 +2,14 @@
 
 本文件记录 Career Scout 的所有重要变更。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [未发布]
+
+增加：
+- 历史里的聚合流程可以整条删除
+
+优化：
+- 上传简历时不用再先点开始新一轮
+
 ## [1.10.2] - 2026-10-08
 
 修复：

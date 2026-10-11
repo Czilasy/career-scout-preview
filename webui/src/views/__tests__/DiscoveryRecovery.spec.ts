@@ -1240,6 +1240,128 @@ describe("Discovery recovery paths", () => {
     vi.unstubAllGlobals();
   });
 
+  // ---------- 冷启动收场：打开时把已收尾的旧轮收掉（复用「开始新一轮」同一条链） ----------
+  // 用户口径：一轮做完就是一轮，"打开应用还停在旧结束轮"要收掉它。刷新原地接回不动、
+  // 未结束的轮与失败待处理的轮不动；收场后旧轮归档进历史，页面回干净第一步。
+  function finishedFlow(profileId: string, overrides: Record<string, unknown> = {}): Record<string, unknown> {
+    return {
+      id: "flow-cold-finished",
+      profile_id: profileId,
+      selection: "all",
+      status: "stopped",
+      tracks: [
+        {
+          id: "track-boss", platform: "boss",
+          scrape_run_id: "scrape-cold-b", screen_run_id: "screen-cold-b", result_run_id: "result-cold-b",
+          status: "stopped", stage: "complete",
+        },
+        {
+          id: "track-zhilian", platform: "zhilian",
+          scrape_run_id: "scrape-cold-z", screen_run_id: "screen-cold-z", result_run_id: "result-cold-z",
+          status: "stopped", stage: "complete",
+        },
+      ],
+      ...overrides,
+    };
+  }
+
+  function stubColdStartFetch(flow: Record<string, unknown>) {
+    const archiveCalls: string[] = [];
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("/api/flows/current")) return response({ ok: true, flow });
+      if (url.endsWith("/api/result-history/archive-latest")) {
+        archiveCalls.push(String((init?.body as string) || ""));
+        return response({ ok: true, archived_run_ids: ["result-cold-b", "result-cold-z"] });
+      }
+      if (url.includes("/api/task-state/")) return response({ status: "stopped", progress: {}, logs: [] });
+      return commonResponse(url) || response({});
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    return { fetchMock, archiveCalls };
+  }
+
+  it("冷启动：上一轮已收尾带结果 → 收场归档并回第一步", async () => {
+    const profileId = "profile-cold-collapse";
+    const { archiveCalls } = stubColdStartFetch(finishedFlow(profileId));
+
+    const wrapper = mount(DiscoveryView, { props: { profileId } });
+    await flushPromises();
+    await flushPromises();
+    await flushPromises();
+
+    const vm = recoveryViewModel(wrapper);
+    // 收场链走完：结果归档请求按本轮 Flow 发出，页面不再停在旧轮的 04。
+    expect(archiveCalls.length).toBe(1);
+    expect(archiveCalls[0]).toContain("flow-cold-finished");
+    expect(vm.activeStep).toBe("upload");
+    expect(vm.resultsPageSeen).toBe(false);
+
+    wrapper.unmount();
+    vi.unstubAllGlobals();
+  });
+
+  it("冷启动：未结束的轮（暂停）不收场，照旧恢复现场", async () => {
+    const profileId = "profile-cold-unfinished";
+    const flow = finishedFlow(profileId, {
+      status: "paused",
+      tracks: [
+        { id: "track-boss", platform: "boss", scrape_run_id: "scrape-cold-b", screen_run_id: null, result_run_id: null, status: "paused", stage: "scrape" },
+        { id: "track-zhilian", platform: "zhilian", scrape_run_id: "scrape-cold-z", screen_run_id: null, result_run_id: null, status: "paused", stage: "scrape" },
+      ],
+    });
+    const { fetchMock } = stubColdStartFetch(flow);
+
+    const wrapper = mount(DiscoveryView, { props: { profileId } });
+    await flushPromises();
+    await flushPromises();
+    await flushPromises();
+
+    // 未结束的轮不被收掉：没有归档请求。
+    expect(fetchMock.mock.calls.some(([url]) => String(url).endsWith("/api/result-history/archive-latest"))).toBe(false);
+
+    wrapper.unmount();
+    vi.unstubAllGlobals();
+  });
+
+  it("刷新（本地有本轮现场）不停留在收场判定：已有现场时保留原页", async () => {
+    const profileId = "profile-cold-refresh-guard";
+    sessionStorage.setItem(`career-scout-workflow:${profileId}`, JSON.stringify({
+      version: 2, unfinished: false, completed: true, activeStep: "results", analysisReady: true,
+      keywords: [], selectedKeywords: [], cityText: "", filterValues: { boss: {}, zhilian: {} },
+      profileSummary: "", profileFacts: {}, scrapeTaskId: "scrape-cold-b", screenTaskId: "screen-cold-b",
+      pausedRunId: "", interruptedRunId: "", recrawlTaskId: "", scrapeCompleted: true,
+      scrapeSnapshot: { status: "completed", progress: {}, logs: [] },
+      screenSnapshot: { status: "completed", progress: {}, logs: [] },
+      recrawlSnapshot: null,
+      pipelineResult: {
+        ok: true, platform: "boss",
+        jobs: [{ job_id: "cold-job", platform: "boss", title: "刷新前现场岗位", verdict: "match" }],
+        dropped: [], total_scraped: 1, total_kept: 1, total_matched: 1, total_dropped: 0,
+      },
+      pipelineResultRunId: "result-cold-b", currentRoundStatus: "screened",
+      resultLoaded: true, resultsPageSeen: true,
+      activeCategory: "matched", resultPlatformFilter: "all",
+      platform: "boss", resultPlatform: "boss",
+    }));
+    localStorage.setItem(`career-scout-workflow:${profileId}:finished`, JSON.stringify({
+      resultsPageSeen: true, finishedPartial: false, platform: "boss", runId: "result-cold-b",
+    }));
+    const { fetchMock } = stubColdStartFetch(finishedFlow(profileId));
+
+    const wrapper = mount(DiscoveryView, { props: { profileId } });
+    await flushPromises();
+    await flushPromises();
+    await flushPromises();
+
+    // 刷新原地接回：这一页不被收场清掉，也不发生归档。
+    expect(recoveryViewModel(wrapper).activeStep).toBe("results");
+    expect(fetchMock.mock.calls.some(([url]) => String(url).endsWith("/api/result-history/archive-latest"))).toBe(false);
+
+    wrapper.unmount();
+    vi.unstubAllGlobals();
+  });
+
   // ---------- SPEC 046 V2 SC-005 / US4-1：刷新后已解锁入口仍可进入 ----------
   // 真实路径：挂载 → 现场存档落位 → Flow 归属成立 → Flow 结果投影仍在飞（水合空窗）。
   // 缺陷现场：空窗里可达集合退回 01+02，用户刚刷新的一页与其余已解锁入口一起被锁回去。

@@ -42,7 +42,7 @@ import type {
   FrozenSearchScope, LocationCondition, Notice, Platform, PlatformCityCatalog,
   PlatformFilterSchema, RoundContext, TaskSnapshot as ApiTaskSnapshot,
 } from "../types";
-import { useDiscoveryState } from "../composables/useDiscoveryState";
+import { unfinishedRoundStep, useDiscoveryState } from "../composables/useDiscoveryState";
 import { useDiscoveryWorkflow } from "../composables/useDiscoveryWorkflow";
 import { useDiscoverySearch } from "../composables/useDiscoverySearch";
 import { useDiscoveryExecution } from "../composables/useDiscoveryExecution";
@@ -236,6 +236,9 @@ const {
   confirmHistoryDelete,
   cancelHistoryDelete,
   deleteHistoryRound,
+  confirmHistoryDeleteFlow,
+  deleteHistoryFlow,
+  historyFlowDeleteTarget,
   archiveHistoryLatest,
 } = state;
 const deps = createDiscoveryDeps({ emit, props });
@@ -650,6 +653,13 @@ watch(restoredTaskHint, (value) => {
           </ul>
         </div>
         <div class="upload-form">
+          <p
+            v-if="hasOldResult && !unfinishedRoundStep(state)"
+            class="upload-new-round-hint"
+            data-testid="upload-new-round-hint"
+          >
+            还在展示上一轮的流程。你也可以直接在这里上传简历并点击「上传并分析」，系统会自动结束上一轮的展示并进入新流程，不需要先点「开始新一轮」。
+          </p>
           <label
             class="file-drop"
             :class="{ active: dragActive, chosen: selectedFile }"
@@ -1134,11 +1144,14 @@ watch(restoredTaskHint, (value) => {
       :error="historyError"
       :deleting="historyDeleting"
       :delete-target="historyDeleteTarget"
+      :flow-delete-target="historyFlowDeleteTarget"
       @close="hideHistory"
       @open-round="openHistoryRound"
       @confirm-delete="confirmHistoryDelete"
       @cancel-delete="cancelHistoryDelete"
       @delete-round="deleteHistoryRound"
+      @confirm-delete-flow="confirmHistoryDeleteFlow"
+      @delete-flow="deleteHistoryFlow"
       @view-log="openHistoryLog"
     />
     <LogViewerDialog

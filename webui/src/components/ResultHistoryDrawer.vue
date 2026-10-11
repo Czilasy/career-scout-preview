@@ -12,6 +12,7 @@ const props = defineProps<{
   error: string;
   deleting: boolean;
   deleteTarget: HistoryRoundItem | null;
+  flowDeleteTarget?: FlowHistoryItem | null;
   detail?: HistoryRoundDetail | null;
   flowItems?: FlowHistoryItem[];
 }>();
@@ -22,6 +23,8 @@ const emit = defineEmits<{
   "confirm-delete": [item: HistoryRoundItem];
   "cancel-delete": [];
   "delete-round": [item: HistoryRoundItem];
+  "confirm-delete-flow": [flow: FlowHistoryItem];
+  "delete-flow": [flow: FlowHistoryItem];
   "view-log": [item: HistoryRoundItem];
 }>();
 
@@ -79,6 +82,23 @@ const platformCounts = computed(() => ({
   zhilian: zhilianItems.value.length + singlePlatformFlowItems.value.filter((flow) => flow.selection === "zhilian").length,
 }));
 const roundItemsById = computed(() => new Map(props.items.map((item) => [item.run_id, item])));
+
+/** 聚合流程级删除资格：任一轨道被服务端权威拦住或仍活动，整条流程都不可删。 */
+function flowDeleteAllowed(flow: FlowHistoryItem): boolean {
+  const tracks = Array.isArray(flow.tracks) ? flow.tracks : [];
+  if (!tracks.length) return false;
+  return tracks.every((track) => flowTrackDeleteAllowed(track));
+}
+
+function flowDeleteTitle(flow: FlowHistoryItem): string {
+  if (flowDeleteAllowed(flow)) {
+    return "删除整条流程（含全部平台）";
+  }
+  const blocked = (Array.isArray(flow.tracks) ? flow.tracks : [])
+    .find((track) => !flowTrackDeleteAllowed(track));
+  return (blocked && authoritativeText(blocked, "delete_block_reason"))
+    || "请先结束或取消流程，再删除整条流程";
+}
 
 function flowTrackHistoryItem(track: FlowHistoryTrack): HistoryRoundItem | undefined {
   return roundItemsById.value.get(flowTrackRunId(track));
@@ -368,7 +388,48 @@ function onRoundRowKeydown(event: KeyboardEvent, item: HistoryRoundItem): void {
                   <strong>流程 · {{ flow.selection === 'all' ? '全部' : platformLabel(flow.selection) }}</strong>
                   <span class="history-flow-time">{{ formatHistoryTime(flow.updated_at || flow.created_at) || "时间未知" }}</span>
                   <span class="history-round-status">{{ flowCardStatus(flow) }}</span>
+                  <button
+                    class="icon-button history-flow-delete"
+                    type="button"
+                    :disabled="deleting || !flowDeleteAllowed(flow)"
+                    :title="flowDeleteTitle(flow)"
+                    aria-label="删除整条流程"
+                    data-testid="history-flow-delete-trigger"
+                    @click.stop="emit('confirm-delete-flow', flow)"
+                  >
+                    <Trash2 :size="16" aria-hidden="true" />
+                  </button>
                 </header>
+                <div
+                  v-if="flowDeleteTarget && flowDeleteTarget.flow_id === flow.flow_id"
+                  class="history-flow-delete-confirm"
+                  data-testid="history-flow-delete-confirm"
+                  @click.stop
+                >
+                  <span class="history-delete-title">删除整条流程？两个平台的轮次都会一起删除</span>
+                  <span class="history-delete-actions">
+                    <button
+                      class="icon-button history-delete-action history-delete-yes"
+                      type="button"
+                      :disabled="deleting"
+                      aria-label="确认删除整条流程"
+                      data-testid="history-flow-delete-confirm-yes"
+                      @click.stop="emit('delete-flow', flow)"
+                    >
+                      <LoaderCircle v-if="deleting" class="spin" :size="18" aria-hidden="true" />
+                      <Check v-else :size="18" aria-hidden="true" />
+                    </button>
+                    <button
+                      class="icon-button history-delete-action history-delete-no"
+                      type="button"
+                      aria-label="取消删除"
+                      data-testid="history-flow-delete-confirm-no"
+                      @click.stop="emit('cancel-delete')"
+                    >
+                      <X :size="18" aria-hidden="true" />
+                    </button>
+                  </span>
+                </div>
                 <div
                   v-for="track in flow.tracks"
                   :key="`${flow.flow_id}-${track.platform}`"
@@ -748,7 +809,7 @@ function onRoundRowKeydown(event: KeyboardEvent, item: HistoryRoundItem): void {
 
 .history-flow-head {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-columns: minmax(0, 1fr) auto auto;
   align-items: center;
   gap: 4px 8px;
   padding-bottom: 10px;
@@ -764,6 +825,24 @@ function onRoundRowKeydown(event: KeyboardEvent, item: HistoryRoundItem): void {
   grid-column: 2;
   grid-row: 1 / span 2;
   color: var(--ink-1);
+}
+
+.history-flow-head > .history-flow-delete {
+  grid-column: 3;
+  grid-row: 1 / span 2;
+  align-self: center;
+}
+
+.history-flow-delete-confirm {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin: 0 0 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--hair);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--panel) 78%, transparent);
 }
 
 .history-flow-track {

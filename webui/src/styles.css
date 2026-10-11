@@ -687,7 +687,20 @@ button:disabled {
   justify-content: center;
   gap: 14px;
   padding: 40px 44px;
-}.file-drop {
+}
+
+.upload-new-round-hint {
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--hair);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--panel) 82%, transparent);
+  color: var(--ink-3);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.file-drop {
   display: flex;
   flex-direction: column;
   align-items: center;

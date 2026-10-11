@@ -551,6 +551,7 @@ const {
   error: historyError,
   deleting: historyDeleting,
   deleteTarget: historyDeleteTarget,
+  flowDeleteTarget: historyFlowDeleteTarget,
   detail: historyDetail,
   show: showHistory,
   hide: hideHistory,
@@ -559,6 +560,8 @@ const {
   confirmDelete: confirmHistoryDelete,
   cancelDelete: cancelHistoryDelete,
   deleteRound: deleteHistoryRound,
+  confirmDeleteFlow: confirmHistoryDeleteFlow,
+  deleteFlow: deleteHistoryFlow,
   archiveAllCurrentResults: archiveHistoryLatest,
 } = historyStore;
 
@@ -1797,6 +1800,9 @@ return {
   confirmHistoryDelete,
   cancelHistoryDelete,
   deleteHistoryRound,
+  confirmHistoryDeleteFlow,
+  deleteHistoryFlow,
+  historyFlowDeleteTarget,
   archiveHistoryLatest,
 };
 }

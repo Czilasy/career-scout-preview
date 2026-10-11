@@ -2,6 +2,7 @@ import { flushPromises } from "@vue/test-utils";
 import {
   setHistoryProfile,
   useResultHistory,
+  type FlowHistoryItem,
   type HistoryRoundItem,
 } from "../resultHistory";
 
@@ -393,6 +394,65 @@ describe("useResultHistory", () => {
     await first;
     await flushPromises();
     expect(history.detail.value?.source_run_id).toBe("h2");
+  });
+
+  it("deletes a whole Flow via one request and reloads the list", async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("/api/result-history/flows/flow-a") && init?.method === "DELETE") {
+        return response({ ok: true, deleted: true, flow_id: "flow-a" });
+      }
+      if (url.includes("/api/result-history/flows")) {
+        return response({ ok: true, items: [] });
+      }
+      if (url.includes("/api/result-history")) {
+        return response({ ok: true, items: [] });
+      }
+      return response({});
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const history = useResultHistory();
+    const flow: FlowHistoryItem = {
+      flow_id: "flow-a",
+      profile_id: "profile",
+      selection: "all",
+      status: "done",
+      tracks: [
+        { platform: "boss", status: "done", result_run_id: "b" },
+        { platform: "zhilian", status: "done", result_run_id: "z" },
+      ],
+    };
+    history.confirmDeleteFlow(flow);
+    expect(history.flowDeleteTarget.value?.flow_id).toBe("flow-a");
+    expect(history.deleteTarget.value).toBeNull();
+
+    await history.deleteFlow(flow);
+    await flushPromises();
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/api/result-history/flows/flow-a",
+      expect.objectContaining({ method: "DELETE" }),
+    );
+    expect(history.flowDeleteTarget.value).toBeNull();
+    expect(history.flowItems.value).toEqual([]);
+  });
+
+  it("keeps a failed Flow delete confirmation visible for retry", async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).includes("/api/result-history/flows/flow-a") && init?.method === "DELETE") {
+        return response({ ok: false, message: "请先结束或取消流程，再删除历史轮次" }, 409);
+      }
+      return response({ ok: true, items: [] });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const history = useResultHistory();
+    const flow: FlowHistoryItem = {
+      flow_id: "flow-a", profile_id: "profile", selection: "all", status: "done", tracks: [],
+    };
+    history.confirmDeleteFlow(flow);
+    await history.deleteFlow(flow);
+    await flushPromises();
+    expect(history.flowDeleteTarget.value?.flow_id).toBe("flow-a");
+    expect(history.error.value).toBeTruthy();
   });
 
   it("backToLatest discards an in-flight round load", async () => {

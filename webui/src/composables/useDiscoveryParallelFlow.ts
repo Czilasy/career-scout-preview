@@ -1000,6 +1000,11 @@ interface ParallelFlowRecoveryDeps {
   restoreRunningTask: () => Promise<unknown>;
   restoreSaved02State: (options?: { preserveResult?: boolean }) => unknown;
   maybeAutoStartNewRound: () => unknown;
+  /**
+   * 冷启动收场（复用「开始新一轮」同一条链）：本地没有任何本轮现场、恢复到的却是
+   * 已收尾带结果的旧轮时调用。刷新、未结束的轮、失败待处理的轮都不走这里。
+   */
+  collapseFinishedRoundOnColdStart?: () => unknown;
   scrapeBusy: Ref<boolean>;
   screenBusy: Ref<boolean>;
   recrawlBusy: Ref<boolean>;
@@ -1063,6 +1068,11 @@ export function registerDiscoveryParallelRecovery(deps: ParallelFlowRecoveryDeps
         if (status === "empty" && isCurrentRecovery()
           && !deps.scrapeBusy.value && !deps.screenBusy.value && !deps.recrawlBusy.value) {
           void deps.maybeAutoStartNewRound();
+        }
+        if (status === "flow" && isCurrentRecovery()
+          && !deps.scrapeBusy.value && !deps.screenBusy.value && !deps.recrawlBusy.value) {
+          // 冷启动打开：上一轮已收尾且带结果时，由协调器决定是否收场（刷新/未结束/失败待处理不动）。
+          void deps.collapseFinishedRoundOnColdStart?.();
         }
       }
     }).catch(() => {

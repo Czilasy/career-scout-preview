@@ -438,5 +438,99 @@ class CrossStoryIntegrationTests(_Fixture):
         self.assertTrue(any(e.get("type") == "late_callback" for e in events))
 
 
+class FlowClosureDeletionTests(_Fixture):
+    """整条聚合流程一次删除：两平台轨道、结果与账本一并清除；活动轨道拒删。"""
+
+    def test_delete_flow_removes_both_tracks_and_flow_row(self):
+        flow = self.make_flow(selection="all")
+        boss_track, _bs, _bn, boss_result = self.seed_finished_track(
+            flow, "boss", with_result=True,
+        )
+        zhilian_track, _zs, _zn, zhilian_result = self.seed_finished_track(
+            flow, "zhilian", with_result=True,
+        )
+        deleted = self.store.delete_flow_closure(flow["id"], profile_id=self.profile)
+        self.assertTrue(deleted)
+        with self.store._connection() as conn:
+            flow_row = conn.execute(
+                "SELECT 1 FROM flows WHERE id = ?", (flow["id"],)
+            ).fetchone()
+            tracks = conn.execute(
+                "SELECT COUNT(*) AS n FROM flow_tracks WHERE flow_id = ?",
+                (flow["id"],),
+            ).fetchone()["n"]
+            runs = conn.execute(
+                "SELECT COUNT(*) AS n FROM screening_runs "
+                "WHERE id IN (?, ?)",
+                (boss_result, zhilian_result),
+            ).fetchone()["n"]
+        self.assertIsNone(flow_row)
+        self.assertEqual(tracks, 0)
+        self.assertEqual(runs, 0)
+
+    def test_delete_flow_refuses_active_track_and_keeps_everything(self):
+        flow = self.make_flow(selection="all")
+        boss_track, _bs, _bn, boss_result = self.seed_finished_track(
+            flow, "boss", with_result=True,
+        )
+        self.store.update_flow_track(
+            flow["id"], "zhilian", profile_id=self.profile,
+            status="running", stage="scrape",
+        )
+        with self.assertRaises(HistoryDeletionBlocked):
+            self.store.delete_flow_closure(flow["id"], profile_id=self.profile)
+        with self.store._connection() as conn:
+            flow_row = conn.execute(
+                "SELECT 1 FROM flows WHERE id = ?", (flow["id"],)
+            ).fetchone()
+            remaining = conn.execute(
+                "SELECT COUNT(*) AS n FROM flow_tracks WHERE flow_id = ?",
+                (flow["id"],),
+            ).fetchone()["n"]
+            result_gone = conn.execute(
+                "SELECT 1 FROM screening_runs WHERE id = ?", (boss_result,)
+            ).fetchone()
+        self.assertIsNotNone(flow_row, "整条流程删除失败时必须整体回滚")
+        self.assertEqual(remaining, 2)
+        self.assertIsNotNone(result_gone)
+
+    def test_delete_flow_refuses_foreign_profile(self):
+        flow = self.make_flow(selection="all")
+        self.seed_finished_track(flow, "boss", with_result=True)
+        self.assertFalse(
+            self.store.delete_flow_closure(flow["id"], profile_id="p-other")
+        )
+        with self.store._connection() as conn:
+            flow_row = conn.execute(
+                "SELECT 1 FROM flows WHERE id = ?", (flow["id"],)
+            ).fetchone()
+        self.assertIsNotNone(flow_row)
+
+    def test_delete_flow_refuses_run_shared_with_another_flow(self):
+        first = self.make_flow(selection="all")
+        track, _scrape, screen_id, result_id = self.seed_finished_track(
+            first, "boss", with_result=True,
+        )
+        second = self.make_flow(selection="all")
+        with self.store._connection() as conn:
+            conn.execute(
+                "UPDATE flow_tracks SET screen_run_id = ? "
+                "WHERE flow_id = ? AND platform = 'zhilian'",
+                (screen_id, second["id"]),
+            )
+        # 共享引用在资格阶段就被权威拒绝（抛阻断，而不是静默 False）。
+        with self.assertRaises(HistoryDeletionBlocked):
+            self.store.delete_flow_closure(first["id"], profile_id=self.profile)
+        with self.store._connection() as conn:
+            flow_row = conn.execute(
+                "SELECT 1 FROM flows WHERE id = ?", (first["id"],)
+            ).fetchone()
+            result_gone = conn.execute(
+                "SELECT 1 FROM screening_runs WHERE id = ?", (result_id,)
+            ).fetchone()
+        self.assertIsNotNone(flow_row, "共享引用拒绝时不得删除任何数据")
+        self.assertIsNotNone(result_gone)
+
+
 if __name__ == "__main__":
     unittest.main()

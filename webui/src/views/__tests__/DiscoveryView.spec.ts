@@ -154,6 +154,47 @@ describe("DiscoveryView", () => {
     vi.unstubAllGlobals();
   });
 
+  it("hints on the upload step that uploading a resume ends the old round without 开始新一轮", async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/api/flows/current")) return response({ ok: true, flow: null });
+      if (url.includes("/api/latest-running-task")) return response(NO_TASK_PAYLOAD);
+      if (url.includes("/api/latest-pipeline-result")) return response({ ok: true, has_result: false });
+      if (url.includes("/api/filter-labels")) return response({ labels: {} });
+      if (url.includes("/api/options")) return response({ ok: true, platform: "boss", city_mapping_version: 1, cities: [] });
+      if (url.endsWith("/api/advanced-settings")) return response({ ok: true, selection: "balanced", settings: {}, last_custom: null, mode_version: null, manual_ranges: {}, config_schema_version: 1 });
+      return response({});
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const wrapper = mount(DiscoveryView, { props: { profileId: "profile-upload-hint" } });
+    await flushPromises();
+    expect(wrapper.find('[data-testid="upload-new-round-hint"]').exists()).toBe(false);
+
+    const setupState = (wrapper.vm as unknown as {
+      $: { setupState: Record<string, unknown> };
+    }).$.setupState;
+    setupState.pipelineResult = {
+      platform: "boss",
+      jobs: [{ job_id: "old-job", platform: "boss", title: "上一轮岗位", verdict: "match" }],
+      dropped: [], total_scraped: 1, total_kept: 1, total_matched: 1,
+    };
+    setupState.resultLoaded = true;
+    await flushPromises();
+
+    const hint = wrapper.get('[data-testid="upload-new-round-hint"]');
+    expect(hint.text()).toContain("上传并分析");
+    expect(hint.text()).toContain("不需要先点「开始新一轮」");
+
+    // 有活体抓取时不做「上传即开新一轮」的承诺，提示隐藏。
+    setupState.scrapeSnapshot = { status: "running", progress: {}, logs: [] };
+    await flushPromises();
+    expect(wrapper.find('[data-testid="upload-new-round-hint"]').exists()).toBe(false);
+
+    wrapper.unmount();
+    vi.unstubAllGlobals();
+  });
+
   it("auto-grows the profile summary and hides the textarea scrollbar", async () => {
     const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
@@ -3284,12 +3325,15 @@ describe("DiscoveryView", () => {
       const wrapper = mount(DiscoveryView, { props: { profileId: "profile-retry-dispose" } });
       await flushPromises();
       await flushPromises();
-      expect(resultCalls).toBe(2);
+      // 冷启动收场链（打开时收掉已收尾旧轮）会按「开始新一轮」同一条链多读一次结果：
+      // 基线≥2，关键是下面 unmount 后不再新增。
+      const beforeUnmount = resultCalls;
+      expect(beforeUnmount).toBeGreaterThanOrEqual(2);
 
       wrapper.unmount();
       await vi.advanceTimersByTimeAsync(2000);
       await flushPromises();
-      expect(resultCalls).toBe(2);
+      expect(resultCalls).toBe(beforeUnmount);
       expect(wrapper.emitted("island-notice") || []).toHaveLength(0);
       vi.unstubAllGlobals();
     } finally {

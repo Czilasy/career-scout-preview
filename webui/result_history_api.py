@@ -103,6 +103,18 @@ def register_result_history_routes(app, store) -> None:
             return _error("persistence_failed", "归档失败", 500)
         return jsonify({"ok": True, "archived_run_ids": run_ids})
 
+    @app.route("/api/result-history/flows/<flow_id>", methods=["DELETE"])
+    def result_flow_history_delete(flow_id: str):
+        try:
+            deleted = service.delete_flow(str(flow_id), _profile_id_arg())
+        except HistoryDeletionBlocked as exc:
+            return _error("history_delete_blocked", str(exc), 409)
+        except Exception:
+            return _error("persistence_failed", "删除失败", 500)
+        if not deleted:
+            return _error("flow_not_found", "流程历史不存在", 404)
+        return jsonify({"ok": True, "deleted": True, "flow_id": str(flow_id)})
+
     @app.route("/api/result-history/<run_id>", methods=["DELETE"])
     def result_history_delete(run_id: str):
         try:

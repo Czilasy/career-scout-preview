@@ -688,6 +688,22 @@ export function useDiscoveryFlowCoordinator(options: DiscoveryFlowCoordinatorOpt
     if (await options.maybeAutoStartNewRound() && isCurrent(requestIntent)) resetFlowNavigationProjection();
   };
 
+  /**
+   * 冷启动收场（复用「开始新一轮」同一条链）：本地没有任何本轮现场——既不是刷新恢复，
+   * 也没有未完成现场——而恢复到的后端当前轮已经收尾、带结果、且没有待处理问题态
+   * （失败/不可用）时，把这一旧轮收掉：归档进历史、回到干净第一步。
+   * 刷新（本地有现场）、未结束的轮、失败待处理的轮一律不动。
+   */
+  const collapseFinishedRoundOnColdStart = async (): Promise<void> => {
+    if (state.resultsPageSeen.value || state.finishedPartial.value
+      || state.unfinishedWorkflowRestored.value || state.restoredWorkflowSnapshot.value) return;
+    const current = flow.flow.value;
+    if (!current || flow.hasUnfinishedRound.value) return;
+    if (current.tracks.some((track) => TRACK_PROBLEM_STATUSES.includes(String(track.status || "")))) return;
+    if (!current.tracks.some((track) => Boolean(String(track.result_run_id || "").trim()))) return;
+    await resetWorkflowAfterSuccess();
+  };
+
   type ProfileFlowRecoveryStatus = "flow" | "empty" | "error" | "stale";
 
   async function refreshParallelFlowForProfile(requestIntent: number): Promise<ProfileFlowRecoveryStatus> {
@@ -766,6 +782,7 @@ export function useDiscoveryFlowCoordinator(options: DiscoveryFlowCoordinatorOpt
     restoreRunningTask: options.restoreRunningTask,
     restoreSaved02State: options.restoreSaved02State,
     maybeAutoStartNewRound: options.maybeAutoStartNewRound,
+    collapseFinishedRoundOnColdStart,
     scrapeBusy: state.scrapeBusy,
     screenBusy: state.screenBusy,
     recrawlBusy: state.recrawlBusy,

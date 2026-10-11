@@ -83,6 +83,8 @@ interface ResultHistoryState {
   detailLoading: boolean;
   deleting: boolean;
   deleteTarget: HistoryRoundItem | null;
+  /** 聚合流程级删除的确认对象（一次删掉整条流程的全部平台轨道）。 */
+  flowDeleteTarget: FlowHistoryItem | null;
 }
 
 const state = reactive<ResultHistoryState>({
@@ -95,6 +97,7 @@ const state = reactive<ResultHistoryState>({
   detailLoading: false,
   deleting: false,
   deleteTarget: null,
+  flowDeleteTarget: null,
 });
 
 let loadSeq = 0;
@@ -139,6 +142,7 @@ export function setHistoryProfile(nextProfileId: string): void {
   state.loading = false;
   state.detailLoading = false;
   state.deleteTarget = null;
+  state.flowDeleteTarget = null;
 }
 
 export function currentHistoryIntent(): number {
@@ -247,10 +251,35 @@ function backToLatest() {
 
 function confirmDelete(item: HistoryRoundItem) {
   state.deleteTarget = item;
+  state.flowDeleteTarget = null;
 }
 
 function cancelDelete() {
   state.deleteTarget = null;
+  state.flowDeleteTarget = null;
+}
+
+/** 聚合流程级删除：确认对象换成整条 Flow（含全部平台轨道）。 */
+function confirmDeleteFlow(flow: FlowHistoryItem) {
+  state.flowDeleteTarget = flow;
+  state.deleteTarget = null;
+}
+
+async function deleteFlow(item: FlowHistoryItem): Promise<void> {
+  if (state.deleting) return;
+  state.deleting = true;
+  try {
+    await apiRequest<{ ok: boolean }>(
+      `/api/result-history/flows/${encodeURIComponent(item.flow_id)}${profileQuery()}`,
+      { method: "DELETE" },
+    );
+    state.flowDeleteTarget = null;
+    await loadHistory({ silent: true });
+  } catch (error) {
+    state.error = error instanceof Error ? error.message : "删除失败";
+  } finally {
+    state.deleting = false;
+  }
 }
 
 async function deleteRound(item: HistoryRoundItem): Promise<void> {
@@ -298,6 +327,8 @@ export function useResultHistory() {
     confirmDelete,
     cancelDelete,
     deleteRound,
+    confirmDeleteFlow,
+    deleteFlow,
     archiveAllCurrentResults,
     setProfile: setHistoryProfile,
   };

@@ -372,5 +372,64 @@ class B096FlowHistoryTests(unittest.TestCase):
             self.assertEqual(response.get_json()["error"], "flow_scope_required")
 
 
+    def test_delete_flow_via_api_removes_all_tracks_and_reports_block_and_missing(self):
+        app = Flask(__name__)
+        register_result_history_routes(app, self.store)
+        client = app.test_client()
+
+        # 活动轨道：整条流程拒绝，什么都不能少。
+        active_flow = self.store.create_flow(
+            profile_id=self.profile_id, selection="all", start_key="delete-flow-active",
+            confirmed_filters={"boss": {}, "zhilian": {}},
+        )
+        self._snapshot(active_flow, "boss", "ActiveFlow")
+        self.store.update_flow_track(
+            active_flow["id"], "zhilian", profile_id=self.profile_id,
+            status="running", stage="scrape",
+        )
+        active_url = f"/api/result-history/flows/{active_flow['id']}"
+        blocked = client.delete(active_url, query_string={"profile_id": self.profile_id})
+        self.assertEqual(blocked.status_code, 409)
+        self.assertEqual(blocked.get_json()["error_code"], "history_delete_blocked")
+        self.assertEqual(
+            len(ResultHistoryService(self.store).list_flow_history(self.profile_id)), 1,
+        )
+        # 同一画像不能同时开两条活的流程；把阻断用的轨道放回终结态，
+        # 让它可以和下面的删除流程共存（只影响本测试的临时库）。
+        with self.store._connection() as conn:
+            conn.execute(
+                "UPDATE flow_tracks SET status = 'failed' "
+                "WHERE flow_id = ? AND platform = 'zhilian'",
+                (active_flow["id"],),
+            )
+
+        flow = self.store.create_flow(
+            profile_id=self.profile_id, selection="all", start_key="delete-flow-api",
+            confirmed_filters={"boss": {}, "zhilian": {}},
+        )
+        boss_run = self._snapshot(flow, "boss", "FlowDelete")
+        zhilian_run = self._snapshot(flow, "zhilian", "FlowDelete")
+        url = f"/api/result-history/flows/{flow['id']}"
+
+        # 跨画像：按不存在处理。
+        self.assertEqual(
+            client.delete(url, query_string={"profile_id": "other"}).status_code, 404,
+        )
+
+        deleted = client.delete(url, query_string={"profile_id": self.profile_id})
+        self.assertEqual(deleted.status_code, 200)
+        self.assertEqual(deleted.get_json()["flow_id"], flow["id"])
+        service = ResultHistoryService(self.store)
+        self.assertIsNone(service.get_round(boss_run, self.profile_id))
+        self.assertIsNone(service.get_round(zhilian_run, self.profile_id))
+        remaining_ids = {
+            entry["flow_id"] for entry in service.list_flow_history(self.profile_id)
+        }
+        self.assertNotIn(flow["id"], remaining_ids)
+
+        missing = client.delete(url, query_string={"profile_id": self.profile_id})
+        self.assertEqual(missing.status_code, 404)
+        self.assertEqual(missing.get_json()["error_code"], "flow_not_found")
+
 if __name__ == "__main__":
     unittest.main()

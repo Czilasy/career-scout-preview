@@ -252,6 +252,105 @@ class ResultHistoryStoreMixin:
                 )
         return True
 
+    def delete_flow_closure(self, flow_id: str, profile_id: str | None = None) -> bool:
+        """User deletion only: atomically remove one whole Flow and every Track.
+
+        Aggregate flows own two platform tracks; deleting the flow removes both
+        in one transaction.  Any active (queued/running/paused) track refuses
+        the deletion before any writes; foreign profile ownership is refused.
+        User job assets are outside this closure.
+        """
+        target = str(flow_id or "")
+        if not target:
+            return False
+        with self._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            self._assert_recovery_writes_allowed(conn)
+            flow = conn.execute(
+                "SELECT * FROM flows WHERE id = ?", (target,)
+            ).fetchone()
+            if flow is None:
+                return False
+            if profile_id and str(flow["profile_id"] or "") != str(profile_id):
+                return False
+            tracks = conn.execute(
+                "SELECT * FROM flow_tracks WHERE flow_id = ?", (target,)
+            ).fetchall()
+            active = {"queued", "running", "paused"}
+            for track in tracks:
+                if str(track["status"] or "") in active:
+                    raise HistoryDeletionBlocked("请先结束或取消流程，再删除历史轮次")
+                eligibility = self.repair_and_analyze_history_deletion(
+                    conn, str(track["id"]), profile_id=profile_id,
+                )
+                if not eligibility["can_delete"]:
+                    raise HistoryDeletionBlocked(
+                        eligibility["delete_block_reason"] or "当前历史轮次暂时不能删除"
+                    )
+
+            rows = conn.execute("SELECT * FROM screening_runs").fetchall()
+            search_rows = conn.execute("SELECT * FROM search_runs").fetchall()
+            seeds: set[str] = set()
+            track_ids = {str(track["id"]) for track in tracks}
+            for track in tracks:
+                seeds.update(
+                    track[key] for key in ("scrape_run_id", "screen_run_id", "result_run_id")
+                    if track[key]
+                )
+            for item in [*rows, *search_rows]:
+                try:
+                    field = (
+                        "execution_params_json"
+                        if "execution_params_json" in item.keys()
+                        else "profile_snapshot_json"
+                    )
+                    params = json.loads(item[field] or "{}")
+                except (TypeError, ValueError):
+                    continue
+                if not isinstance(params, dict):
+                    continue
+                if str(params.get("track_id") or "") in track_ids or str(params.get("flow_id") or "") == target:
+                    seeds.add(item["id"])
+
+            ids = sorted(self._history_closure_ids(rows, seeds))
+            if ids:
+                marks = ",".join("?" for _ in ids)
+                for table in ("screening_runs", "search_runs", "tasks"):
+                    related = conn.execute(
+                        f"SELECT * FROM {table} WHERE id IN ({marks})", ids
+                    ).fetchall()
+                    for item in related:
+                        if item["status"] not in active:
+                            continue
+                        if table == "search_runs" and self._proven_stale_queue(conn, ids, item["id"]):
+                            continue
+                        raise HistoryDeletionBlocked("请先结束或取消流程，再删除历史轮次")
+                # Never erase a run still owned by a track outside this flow.
+                shared = conn.execute(
+                    f"SELECT id FROM flow_tracks WHERE (scrape_run_id IN ({marks}) "
+                    f"OR screen_run_id IN ({marks}) OR result_run_id IN ({marks}))",
+                    ids * 3,
+                ).fetchall()
+                if any(str(item["id"]) not in track_ids for item in shared):
+                    return False
+                conn.execute(
+                    f"DELETE FROM whitebox_runs WHERE owner_id IN ({marks}) OR parent_owner_id IN ({marks})",
+                    ids * 2,
+                )
+                conn.execute(f"DELETE FROM task_logs WHERE task_id IN ({marks})", ids)
+                conn.execute(f"DELETE FROM tasks WHERE id IN ({marks})", ids)
+                conn.execute(f"DELETE FROM screening_runs WHERE id IN ({marks})", ids)
+                conn.execute(f"DELETE FROM search_runs WHERE id IN ({marks})", ids)
+
+            if tracks:
+                track_marks = ",".join("?" for _ in tracks)
+                conn.execute(
+                    f"DELETE FROM flow_tracks WHERE id IN ({track_marks})",
+                    [str(track["id"]) for track in tracks],
+                )
+            conn.execute("DELETE FROM flows WHERE id = ?", (target,))
+        return True
+
     def _proven_stale_queue(self, conn, ids, run_id) -> bool:
         """同一删除事务内证明该 queued search 只是已终结执行留下的残留。
 

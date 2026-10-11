@@ -647,6 +647,61 @@ describe("ResultHistoryDrawer", () => {
     await wrapper.get('[data-testid="history-delete-confirm-no"]').trigger("click");
     expect(wrapper.emitted("cancel-delete")).toHaveLength(1);
   });
+  it("deletes a whole aggregate flow from one outer button instead of per-track", async () => {
+    const flow: FlowHistoryItem = {
+      flow_id: "flow-delete-all",
+      profile_id: "profile-flow",
+      selection: "all",
+      status: "done",
+      created_at: "2026-10-01 10:00:00",
+      updated_at: "2026-10-01 10:05:00",
+      legacy: false,
+      screened_count: 2,
+      tracks: [
+        { id: "track-b", platform: "boss", status: "done", result_run_id: "boss-result", jobs: [{ job_id: "b1" }], screened_count: 1, can_delete: true },
+        { id: "track-z", platform: "zhilian", status: "done", result_run_id: "zhilian-result", jobs: [{ job_id: "z1" }], screened_count: 1, can_delete: true },
+      ],
+    };
+    const wrapper = await mountDrawer({ items: [], flowItems: [flow] });
+
+    const trigger = wrapper.get('[data-testid="history-flow-delete-trigger"]');
+    expect(trigger.attributes("disabled")).toBeUndefined();
+    expect(trigger.attributes("title")).toContain("删除整条流程");
+    await trigger.trigger("click");
+    expect(wrapper.emitted("confirm-delete-flow")?.[0]).toEqual([flow]);
+
+    await wrapper.setProps({ flowDeleteTarget: flow });
+    expect(wrapper.find('[data-testid="history-flow-delete-confirm"]').exists()).toBe(true);
+    await wrapper.get('[data-testid="history-flow-delete-confirm-no"]').trigger("click");
+    expect(wrapper.emitted("cancel-delete")).toHaveLength(1);
+
+    await wrapper.get('[data-testid="history-flow-delete-confirm-yes"]').trigger("click");
+    expect(wrapper.emitted("delete-flow")?.[0]).toEqual([flow]);
+  });
+
+  it("keeps the aggregate flow delete disabled when one track is blocked", async () => {
+    const flow: FlowHistoryItem = {
+      flow_id: "flow-delete-blocked",
+      profile_id: "profile-flow",
+      selection: "all",
+      status: "failed",
+      created_at: "2026-10-01 10:00:00",
+      updated_at: "2026-10-01 10:05:00",
+      legacy: false,
+      screened_count: 1,
+      tracks: [
+        { id: "track-b", platform: "boss", status: "done", result_run_id: "boss-result", jobs: [{ job_id: "b1" }], screened_count: 1, can_delete: true },
+        { id: "track-z", platform: "zhilian", status: "failed", jobs: [], screened_count: 0, can_delete: false, delete_block_reason: "该历史轮次仍被其它平台运行线引用，无法删除" },
+      ],
+    };
+    const wrapper = await mountDrawer({ items: [], flowItems: [flow] });
+    const trigger = wrapper.get('[data-testid="history-flow-delete-trigger"]');
+    expect(trigger.attributes("disabled")).toBeDefined();
+    expect(trigger.attributes("title")).toContain("仍被其它平台运行线引用");
+    await trigger.trigger("click");
+    expect(wrapper.emitted("confirm-delete-flow")).toBeUndefined();
+  });
+
   it("does not render round location summary", async () => {
     const detail = {
       ok: true,

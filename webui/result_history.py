@@ -251,3 +251,7 @@ class ResultHistoryService:
         """手动整轮删除：关联轨道、任务、结果及日志一起清除，保留其他轨道。"""
         from webui import run_cleanup
         return run_cleanup.delete_run(self.store, run_id, profile_id=profile_id)
+
+    def delete_flow(self, flow_id: str, profile_id: str | None = None) -> bool:
+        """手动整流程删除：聚合流程内的全部平台轨道一次清除。"""
+        return self.store.delete_flow_closure(str(flow_id), profile_id=profile_id)
