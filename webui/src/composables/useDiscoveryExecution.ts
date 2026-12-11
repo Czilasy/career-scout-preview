@@ -3,6 +3,7 @@
 import { computed, nextTick } from "vue";
 import type { Ref } from "vue";
 import type { DiscoveryState } from "./useDiscoveryState";
+import { resetResultRunIds } from "./discoveryResultSource";
 import { hasUnfinishedRound } from "./useDiscoveryState";
 import type { ExecutionNeeds } from "./discoveryDeps";
 import { ApiError, apiRequest, errorMessage, settingsApi, userFacingMessage } from "../api";
@@ -24,7 +25,6 @@ import type {
 } from "../types";
 import TaskProgress from "../components/TaskProgress.vue";
 import {
-  buildSearchScriptParams,
   createCityCatalogLoader,
   createPlatformState,
   createSchemaLoader,
@@ -40,6 +40,7 @@ import OneClickScreenDialog, {
   crossPlatformDedupeEnabled,
 } from "../components/OneClickScreenDialog.vue";
 import { setThemePlatform } from "../composables/useTheme";
+import { buildSearchSubmission, preflightSearchSubmission, submitSearch } from "./discoverySubmission";
 import type { AiScreenLaunch } from "./useDiscoveryState";
 import type { OneClickLaunch } from "./useDiscoveryState";
 import type { TaskSnapshot } from "./useDiscoveryState";
@@ -95,7 +96,7 @@ async function saveCancelledScrapeResult(
 }
 
 export function useDiscoveryExecution(state: DiscoveryState, deps: ExecutionNeeds) {
-  const { activeCategory, activeTaskRestored, advancedPanelsOpen, analysisReady, autoScreenArmed, autoScreenFields, autoScreenProfile, cancelBusy, cityList, currentRoundStatus, draftPlatform, effectiveSearchCities, filterValues, finishSaveBusy, finishedPartial, historyDetail, historyMode, historyRound, historyScreenBusy, interruptedRunId, locationDraft, nationalScopeConfirm, oneClickOpen, pausedRunId, pipelineBusy, pipelineResult, pipelineResultRunId, platformBeforeHistory, platformState, pollRetryCount, pollTimer, profileConfirmed, profileError, profileFacts, profileSummary, recrawlBusy, recrawlPlatformGuide, recrawlSnapshot, recrawlTaskId, restoredTaskHint, resultEpoch, resultLoaded, resultPlatformFilter, resultRunIds, resultsPageSeen, resumeAnalysisPhase, resumeAnalysisRestore, resumeError, schemaRef, scrapeActionBusy, scrapeBusy, scrapeCompleted, scrapeSnapshot, scrapeTaskId, screenBusy, screenPanelOpen, screenSnapshot, screenTaskId, searchPanelsOpen, selectedKeywords, uploadBusy, workflowEpoch } = state;
+  const { activeCategory, activeTaskRestored, advancedPanelsOpen, analysisReady, autoScreenArmed, autoScreenFields, autoScreenProfile, cancelBusy, cityList, currentRoundStatus, draftPlatform, effectiveSearchCities, filterValues, finishSaveBusy, finishedPartial, historyDetail, historyMode, historyRound, historyScreenBusy, interruptedRunId, locationDraft, nationalScopeConfirm, oneClickOpen, pagesValue, pausedRunId, pipelineBusy, pipelineResult, pipelineResultRunId, platformBeforeHistory, platformState, pollRetryCount, pollTimer, profileConfirmed, profileError, profileFacts, profileSummary, recrawlBusy, recrawlPlatformGuide, recrawlSnapshot, recrawlTaskId, restoredTaskHint, resultEpoch, resultLoaded, resultPlatformFilter, resultRunIds, resultsPageSeen, resumeAnalysisPhase, resumeAnalysisRestore, resumeError, schemaRef, scrapeActionBusy, scrapeBusy, scrapeCompleted, scrapeSnapshot, scrapeTaskId, screenBusy, screenPanelOpen, screenSnapshot, screenTaskId, searchPanelsOpen, selectedKeywords, uploadBusy, workflowEpoch } = state;
   const navigateStep = (step: string, options?: Parameters<DiscoveryState["navigateStep"]>[1]) => state.navigateStep(step, options);
   const { clearWorkflowState, enrichPausedSnapshot, enterScreenStep, enterSearchStep, isCompletedTaskStatus, isLoginErrorCode, loadCityCatalog, loadFilterLabels, loadLatestResult, notify, pollRecrawl, pollTask, refreshScopePreview, requireProfileConfirmed, restoreLocationsFromContext, returnToLatest, setDraftPlatform, setPipelineResult, showLoginGuide, validateProfileForScreen } = deps;
 
@@ -584,32 +585,24 @@ async function startScrape(options: OneClickLaunch = {}) {
     deps.notify("当前已有任务在运行或暂停，请先处理完再开始新任务", "warning");
     return;
   }
-  const scriptParams = buildSearchScriptParams(
-    selectedKeywords.value,
-    effectiveSearchCities.value,
-    locationDraft.allLocations(draftPlatform.value, cityList.value),
-  );
+  const keywords = selectedKeywords.value;
+  const cities = effectiveSearchCities.value;
+  const locations = locationDraft.allLocations(draftPlatform.value, cityList.value);
   // 城市为空时，入口已先弹出全国范围确认；确认后用 effectiveSearchCities
   // 生成的“全国”继续，不能在这里再次按空城市拦截。
-  if (!scriptParams.keyword) {
+  if (!keywords.some((item) => String(item || "").trim())) {
     deps.notify("请确认至少一个关键词", "warning");
     return;
   }
-  // Spec 038 B091 FR-019：开抓前校验至少 1 账号选中参与轮询
-  // 全取消所有账号勾选时阻止开抓（默认零配置：账号默认全选，本校验只在
-  // 用户主动取消所有账号后拦截；账号簿读取失败不阻断开抓，后端会兜底）。
-  try {
-    const accountsData = await apiRequest<{
-      accounts: Array<{ pool?: { selected: boolean } }>;
-    }>("/api/browser-accounts");
-    const anySelected = accountsData.accounts.some((a) => a.pool?.selected ?? true);
-    if (!anySelected) {
-      deps.notify("请至少勾选一个账号参与轮询后再开抓", "warning");
-      return;
-    }
-  } catch {
-    // 读取异常时继续提交，由任务创建端的 FR-019 硬门禁裁决；避免把短暂
-    // 的账号簿读取异常误报成用户不可开抓。
+  const preflight = await preflightSearchSubmission({
+    platforms: [draftPlatform.value],
+    keywords,
+    cities,
+    profileSummary: profileSummary.value,
+  });
+  if (!preflight.ok) {
+    deps.notify(preflight.message || "无法开始抓取", "warning");
+    return;
   }
   const preview = await deps.refreshScopePreview();
   if (!preview) return;
@@ -636,24 +629,21 @@ async function startScrape(options: OneClickLaunch = {}) {
   recrawlSnapshot.value = null;
   currentRoundStatus.value = "";
   try {
-    const data = await apiRequest<{ task_id: string }>("/api/execute-search", {
-      method: "POST",
-      json: {
-        platform: draftPlatform.value,
-        profile_id: state.profileId.value,
-        script_params: scriptParams,
-        scope_digest: preview.scope_digest,
-        profile_summary: profileSummary.value,
-        profile_facts: profileFacts.value,
-        ...(options.autoScreen ? {
-          auto_screen: true,
-          auto_screen_fields: options.fields || {},
-          auto_screen_profile: options.profile || "",
-          // B033：一键自动筛选同样冻结画像事实快照，刷新后接续不丢三通道输入
-          auto_screen_facts: profileFacts.value,
-        } : {}),
-      },
-    });
+    const data = await submitSearch(buildSearchSubmission({
+      platform: draftPlatform.value,
+      profileId: state.profileId.value,
+      keywords,
+      cities,
+      locations,
+      pages: pagesValue.value,
+      scopeDigest: preview.scope_digest,
+      profileSummary: profileSummary.value,
+      profileFacts: profileFacts.value,
+      autoScreen: Boolean(options.autoScreen),
+      autoScreenFields: options.fields || {},
+      autoScreenProfile: options.profile || "",
+      autoScreenFacts: profileFacts.value,
+    }));
     scrapeTaskId.value = data.task_id;
     await deps.pollTask(data.task_id, "scrape");
   } catch (error) {
@@ -1304,7 +1294,7 @@ async function startScreenFromHistory() {
   pipelineResult.value = null;
   pipelineResultRunId.value = "";
   resultLoaded.value = false;
-  resultRunIds.value = { boss: "", zhilian: "" };
+  resetResultRunIds(resultRunIds.value);
   resultEpoch.value += 1;
   currentRoundStatus.value = "";
   platformState.setDraftPlatform(detail.platform);

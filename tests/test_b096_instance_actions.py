@@ -1,4 +1,5 @@
 """046 V2 instance action contracts; isolated SQLite and HTTP test client."""
+import pathlib
 import unittest
 import threading
 from types import SimpleNamespace
@@ -176,6 +177,38 @@ class InstanceActionTests(unittest.TestCase):
         response = self.action(flow, track, "pause", expected_run_id="old-scrape")
         self.assertEqual(response.status_code, 409, response.get_json())
         self.assertEqual(calls, [])
+
+    def test_sc010_track_actions_share_the_single_platform_instance_actions(self):
+        """SC-010 structural evidence: no second action implementation.
+
+        Track pause/resume/stop delegate to the same coordinator used by the
+        single-platform task endpoints, and finish goes through the single
+        /api/task/finish/<run_id> route.
+        """
+        root = pathlib.Path(__file__).resolve().parents[1]
+        coordinator = (root / "webui" / "flow_task_coordinator.py").read_text(encoding="utf-8")
+        actions = (root / "webui" / "flow_task_actions.py").read_text(encoding="utf-8")
+        operations = (root / "webui" / "flow_track_operations.py").read_text(encoding="utf-8")
+        finish = (root / "webui" / "task_continue_finish.py").read_text(encoding="utf-8")
+        frontend = (root / "webui" / "src" / "composables" / "useDiscoveryExecution.ts").read_text(encoding="utf-8")
+        view = (root / "webui" / "src" / "composables" / "useDiscoveryInstanceActions.ts").read_text(encoding="utf-8")
+
+        # pause: Track -> operate_bound_task -> delegate_task_pause -> api_task_pause
+        self.assertIn("def operate_bound_task", coordinator)
+        self.assertIn("from webui.flow_task_actions import delegate_task_pause", coordinator)
+        self.assertIn('current_app.view_functions.get("api_task_pause")', actions)
+        # stop: Track -> request_stop(STOP_MODE_CANCEL) + atomic persist
+        self.assertIn("request_stop(task, stop_event, STOP_MODE_CANCEL)", coordinator)
+        self.assertIn("_persist_bound_task_cancelled(ctx, task_id)", coordinator)
+        # resume: Track -> existing continuation route
+        self.assertIn("_call_flow_continuation(ctx, task_id, platform, flow, track)", coordinator)
+        # Track operations delegate rather than reimplementing
+        self.assertIn("operate_flow_task_with_reason", operations)
+        self.assertIn("operate_bound_task(scoped, action, platform, flow, track)", operations)
+        # finish: one route, both entries
+        self.assertIn('@app.route("/api/task/finish/<run_id>", methods=["POST"])', finish)
+        self.assertIn("/api/task/finish/${encodeURIComponent(runId)}", frontend)
+        self.assertIn("deps.finish(runId", view)
 
     def test_flow_immediate_pause_reuses_task_pause_guard_for_exact_run(self):
         flow, track, run_id = self.seed(status="running")

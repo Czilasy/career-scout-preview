@@ -1253,6 +1253,13 @@ describe("useDiscoveryParallelFlow", () => {
     let currentFlow: typeof flow | null = null;
     const request = async <T>(url: string, options?: Record<string, unknown>): Promise<T> => {
       calls.push({ url, options });
+      if (url === "/api/search-scope/preview") {
+        const body = options?.json as Record<string, unknown>;
+        return { ok: true, scope: { platform: body.platform, keywords: body.keywords, scope_kind: body.scope_kind,
+          cities: body.cities, pages_per_combination: body.pages_per_combination, combination_count: 1,
+          planned_pages: body.pages_per_combination, task_size: "small", scope_digest: `digest-${String(body.platform)}` },
+          deduplicated: { keywords: [], cities: [] } } as T;
+      }
       if (url === "/api/flows") { currentFlow = flow; return { flow } as T; }
       if (url === "/api/execute-search") return { task_id: `task-${calls.length}` } as T;
       return { flow: currentFlow } as T;
@@ -1272,6 +1279,145 @@ describe("useDiscoveryParallelFlow", () => {
     expect(launches[0].options?.json).toMatchObject({ flow_id: "flow-2", profile_id: "profile-1" });
   });
 
+  it("previews both tracks while the dialog is still preparing so the size hint is right before submit", async () => {
+    // 缺陷：两槽预览只在 start() 里写，提交前的规模提示永远只算单轨。
+    const previews: Array<{ platform: string; pages: number }> = [];
+    const calls: string[] = [];
+    const request = async <T>(url: string, options?: Record<string, unknown>): Promise<T> => {
+      calls.push(url);
+      if (url === "/api/search-scope/preview") {
+        const body = options?.json as Record<string, unknown>;
+        return { ok: true, scope: {
+          platform: body.platform, keywords: body.keywords, scope_kind: body.scope_kind,
+          cities: body.cities, pages_per_combination: body.pages_per_combination,
+          combination_count: 3, planned_pages: Number(body.pages_per_combination) * 3,
+          task_size: "large", scope_digest: `digest-${String(body.platform)}`,
+        } } as T;
+      }
+      if (url.startsWith("/api/flows/current")) return { flow: null } as T;
+      return { fields: [] } as T;
+    };
+    const state = useDiscoveryParallelFlow({
+      profileId: "profile-1",
+      request,
+      onScopePreview: (platform, preview) => previews.push({ platform, pages: preview.planned_pages }),
+    });
+
+    await state.prepareDialog(
+      { boss: {}, zhilian: {} },
+      { keywords: ["Python"], cities: ["上海"], locations: {}, pages: 4, selection: "all" },
+    );
+
+    // 对话框还没提交，两轨的 planned_pages 已经落到各自槽位（合计 24 页）。
+    expect(calls.filter((url) => url === "/api/search-scope/preview")).toHaveLength(2);
+    expect(previews).toEqual([{ platform: "boss", pages: 12 }, { platform: "zhilian", pages: 12 }]);
+    expect(calls).not.toContain("/api/flows");
+  });
+
+  it("reuses the previews frozen during dialog preparation instead of previewing twice on submit", async () => {
+    const flow = {
+      id: "flow-preview-reuse", profile_id: "profile-1", selection: "all" as const,
+      tracks: [
+        { id: "b", flow_id: "flow-preview-reuse", platform: "boss" as const, status: "queued", stage: "pending" },
+        { id: "z", flow_id: "flow-preview-reuse", platform: "zhilian" as const, status: "queued", stage: "pending" },
+      ],
+    };
+    const calls: Array<{ url: string; options?: Record<string, unknown> }> = [];
+    const request = async <T>(url: string, options?: Record<string, unknown>): Promise<T> => {
+      calls.push({ url, options });
+      if (url === "/api/search-scope/preview") {
+        const body = options?.json as Record<string, unknown>;
+        return { ok: true, scope: {
+          platform: body.platform, keywords: body.keywords, scope_kind: body.scope_kind,
+          cities: body.cities, pages_per_combination: body.pages_per_combination,
+          combination_count: 1, planned_pages: body.pages_per_combination,
+          task_size: "small", scope_digest: `digest-${String(body.platform)}`,
+        } } as T;
+      }
+      if (url === "/api/flows") return { flow } as T;
+      if (url === "/api/execute-search") return { task_id: "reuse-task" } as T;
+      if (url.startsWith("/api/flows/current")) return { flow: null } as T;
+      return { flow } as T;
+    };
+    const state = useDiscoveryParallelFlow({ profileId: "profile-1", request });
+    await state.prepareDialog(
+      { boss: {}, zhilian: {} },
+      { keywords: ["Python"], cities: ["上海"], locations: {}, pages: 10, selection: "all" },
+    );
+    await state.start("all");
+    state.clearPolling();
+
+    expect(calls.filter((call) => call.url === "/api/search-scope/preview")).toHaveLength(2);
+    const launches = calls.filter((call) => call.url === "/api/execute-search");
+    expect(launches).toHaveLength(2);
+    for (const launch of launches) {
+      const body = launch.options?.json as Record<string, unknown>;
+      expect(body.scope_digest).toBe(`digest-${String(body.platform)}`);
+      expect((body.script_params as Record<string, unknown>).pages).toBe(10);
+    }
+  });
+
+  it("does not create a Flow when a preview fails, and never submits with a missing scope", async () => {
+    const calls: string[] = [];
+    const request = async <T>(url: string): Promise<T> => {
+      calls.push(url);
+      if (url === "/api/search-scope/preview") throw new Error("范围校验失败");
+      if (url.startsWith("/api/flows/current")) return { flow: null } as T;
+      return { fields: [] } as T;
+    };
+    const state = useDiscoveryParallelFlow({ profileId: "profile-1", request });
+    await state.prepareDialog(
+      { boss: {}, zhilian: {} },
+      { keywords: ["Python"], cities: ["上海"], locations: {}, pages: 3, selection: "all" },
+    );
+    await expect(state.start("all")).rejects.toThrow("范围校验失败");
+    expect(calls).not.toContain("/api/flows");
+    expect(calls).not.toContain("/api/execute-search");
+  });
+
+  it("writes each platform scope preview back to its own slot (SC-011)", async () => {
+    const previews: Array<{ platform: string; digest: string; pages: number }> = [];
+    const flow = {
+      id: "flow-preview-slots", profile_id: "profile-1", selection: "all" as const,
+      tracks: [
+        { id: "b", flow_id: "flow-preview-slots", platform: "boss" as const, status: "queued", stage: "pending" },
+        { id: "z", flow_id: "flow-preview-slots", platform: "zhilian" as const, status: "queued", stage: "pending" },
+      ],
+    };
+    const request = async <T>(url: string, options?: Record<string, unknown>): Promise<T> => {
+      if (url === "/api/search-scope/preview") {
+        const body = options?.json as Record<string, unknown>;
+        return { ok: true, scope: {
+          platform: body.platform, keywords: body.keywords, scope_kind: body.scope_kind,
+          cities: body.cities, pages_per_combination: body.pages_per_combination,
+          combination_count: 2, planned_pages: Number(body.pages_per_combination) * 2,
+          task_size: "large", scope_digest: `digest-${String(body.platform)}`,
+        } } as T;
+      }
+      if (url === "/api/flows") return { flow } as T;
+      if (url === "/api/execute-search") return { task_id: "t" } as T;
+      if (url.startsWith("/api/flows/current")) return { flow: null } as T;
+      return { flow } as T;
+    };
+    const state = useDiscoveryParallelFlow({
+      profileId: "profile-1",
+      request,
+      onScopePreview: (platform, preview) => previews.push({
+        platform, digest: preview.scope_digest, pages: preview.planned_pages,
+      }),
+    });
+    await state.prepareDialog(
+      { boss: {}, zhilian: {} },
+      { keywords: ["Python"], cities: ["上海"], locations: {}, pages: 10 },
+    );
+    await state.start("all");
+    state.clearPolling();
+
+    expect(previews).toHaveLength(2);
+    expect(Object.fromEntries(previews.map((item) => [item.platform, item.pages])))
+      .toEqual({ boss: 20, zhilian: 20 });
+  });
+
   it("freezes the same platform values into both execute-search requests", async () => {
     const calls: Array<{ url: string; options?: Record<string, unknown> }> = [];
     const flow = {
@@ -1283,6 +1429,13 @@ describe("useDiscoveryParallelFlow", () => {
     };
     const request = async <T>(url: string, options?: Record<string, unknown>): Promise<T> => {
       calls.push({ url, options });
+      if (url === "/api/search-scope/preview") {
+        const body = options?.json as Record<string, unknown>;
+        return { ok: true, scope: { platform: body.platform, keywords: body.keywords, scope_kind: body.scope_kind,
+          cities: body.cities, pages_per_combination: body.pages_per_combination, combination_count: 1,
+          planned_pages: body.pages_per_combination, task_size: "small", scope_digest: `digest-${String(body.platform)}` },
+          deduplicated: { keywords: [], cities: [] } } as T;
+      }
       if (url === "/api/flows") return { flow } as T;
       if (url === "/api/execute-search") return { task_id: `frozen-${calls.length}` } as T;
       if (url.startsWith("/api/flows/current")) return { flow: null } as T;
@@ -1319,6 +1472,72 @@ describe("useDiscoveryParallelFlow", () => {
     state.clearPolling();
   });
 
+
+  it("submits the frozen pages and scope digest with each platform search", async () => {
+    const calls: Array<{ url: string; options?: Record<string, unknown> }> = [];
+    const flow = {
+      id: "flow-scope",
+      profile_id: "profile-1",
+      selection: "all" as const,
+      tracks: [
+        { id: "b", flow_id: "flow-scope", platform: "boss" as const, status: "queued", stage: "pending" },
+        { id: "z", flow_id: "flow-scope", platform: "zhilian" as const, status: "queued", stage: "pending" },
+      ],
+    };
+    const request = async <T>(url: string, options?: Record<string, unknown>): Promise<T> => {
+      calls.push({ url, options });
+      if (url === "/api/search-scope/preview") {
+        const body = options?.json as Record<string, unknown>;
+        return { ok: true, scope: { platform: body.platform, keywords: body.keywords, scope_kind: body.scope_kind,
+          cities: body.cities, locations: body.locations, pages_per_combination: body.pages_per_combination,
+          combination_count: 1, planned_pages: body.pages_per_combination, task_size: "small",
+          scope_digest: `digest-${String(body.platform)}` }, deduplicated: { keywords: [], cities: [] } } as T;
+      }
+      if (url === "/api/flows") return { flow } as T;
+      if (url === "/api/execute-search") return { task_id: `scope-${calls.length}` } as T;
+      if (url.startsWith("/api/flows/current")) return { flow: null } as T;
+      return { flow } as T;
+    };
+    const state = useDiscoveryParallelFlow({ profileId: "profile-1", request });
+    await state.prepareDialog(
+      { boss: {}, zhilian: {} },
+      { keywords: ["Python"], cities: ["全国"], locations: {}, pages: 10 },
+    );
+    await state.start("all");
+
+    const previews = calls.filter((call) => call.url === "/api/search-scope/preview");
+    expect(previews).toHaveLength(2);
+    for (const preview of previews) {
+      const body = preview.options?.json as Record<string, unknown>;
+      expect(body.scope_kind).toBe("nationwide");
+      expect(body.cities).toEqual([]);
+    }
+    const launches = calls.filter((call) => call.url === "/api/execute-search");
+    expect(launches).toHaveLength(2);
+    for (const launch of launches) {
+      const body = launch.options?.json as Record<string, unknown>;
+      expect(body.scope_digest).toBe(`digest-${String(body.platform)}`);
+      expect((body.script_params as Record<string, unknown>).pages).toBe(10);
+    }
+    state.clearPolling();
+  });
+
+  it("does not start a single-platform Flow search when the scope preview fails", async () => {
+    const calls: string[] = [];
+    const request = async <T>(url: string): Promise<T> => {
+      calls.push(url);
+      if (url === "/api/search-scope/preview") throw new Error("范围校验失败");
+      return { flow: null } as T;
+    };
+    const state = useDiscoveryParallelFlow({ profileId: "profile-1", request });
+    await state.prepareDialog(
+      { boss: {}, zhilian: {} },
+      { keywords: ["Python"], cities: ["全国"], locations: {}, pages: 10, selection: "boss" },
+    );
+    await expect(state.start("boss")).rejects.toThrow("范围校验失败");
+    expect(calls).not.toContain("/api/flows");
+    state.clearPolling();
+  });
   it("forwards the existing cross-platform dedupe switch to both platform requests", async () => {
     const calls: Array<{ url: string; options?: Record<string, unknown> }> = [];
     const flow = {
@@ -1332,6 +1551,13 @@ describe("useDiscoveryParallelFlow", () => {
     };
     const request = async <T>(url: string, options?: Record<string, unknown>): Promise<T> => {
       calls.push({ url, options });
+      if (url === "/api/search-scope/preview") {
+        const body = options?.json as Record<string, unknown>;
+        return { ok: true, scope: { platform: body.platform, keywords: body.keywords, scope_kind: body.scope_kind,
+          cities: body.cities, pages_per_combination: body.pages_per_combination, combination_count: 1,
+          planned_pages: body.pages_per_combination, task_size: "small", scope_digest: `digest-${String(body.platform)}` },
+          deduplicated: { keywords: [], cities: [] } } as T;
+      }
       if (url === "/api/flows") return { flow } as T;
       if (url === "/api/execute-search") return { task_id: "dedupe-task" } as T;
       if (url.startsWith("/api/flows/current")) return { flow: null } as T;

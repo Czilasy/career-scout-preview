@@ -49,9 +49,10 @@ class FlowPreflightRecoveryMixin:
         if not keywords or not cities:
             raise FlowResumeError("scope_validation_failed", "暂停任务缺少关键词或城市")
         try:
-            # execute-search uses three pages when the request omits pages;
-            # retrying must preserve that frozen source contract.
-            pages = int(script_params.get("pages") or 3)
+            # D-13: only a legacy snapshot that never recorded pages falls back
+            # to the execute-search default of 3.  A frozen pages=10 stays 10.
+            raw_pages = script_params.get("pages")
+            pages = int(raw_pages) if raw_pages not in (None, "") else 3
         except (TypeError, ValueError) as exc:
             raise FlowResumeError("scope_validation_failed", "暂停任务的页数无效") from exc
         locations = script_params.get("locations") or []

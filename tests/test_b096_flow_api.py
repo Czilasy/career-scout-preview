@@ -346,6 +346,152 @@ class B096FlowApiTests(unittest.TestCase):
         )
         self.assertEqual(wrong_profile.status_code, 404)
 
+    def test_pipeline_export_csv_combines_both_flow_track_snapshots(self):
+        first = self.store.save_pipeline_result(
+            {
+                "platform": "boss",
+                "jobs": [{"platform_job_id": "boss-1", "title": "BOSS 岗位", "verdict": "match"}],
+                "dropped": [], "total_scraped": 1,
+            },
+            {"platform": "boss"}, profile_id=self.profile_id,
+        )
+        second = self.store.save_pipeline_result(
+            {
+                "platform": "zhilian",
+                "jobs": [{"platform_job_id": "zhilian-1", "title": "智联岗位", "verdict": "match"}],
+                "dropped": [], "total_scraped": 1,
+            },
+            {"platform": "zhilian"}, profile_id=self.profile_id,
+        )
+        app = Flask(__name__)
+        from webui.results_api import register_results_routes
+        register_results_routes(app, SimpleNamespace(store=self.store, operational_errors=(Exception,)))
+        client = app.test_client()
+
+        response = client.get(f"/api/pipeline-result/export.csv?run_ids={first},{second}")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("career_scout_jobs_all.csv", response.headers["Content-Disposition"])
+        text = response.get_data(as_text=True)
+        self.assertIn("BOSS 岗位", text)
+        self.assertIn("智联岗位", text)
+
+    def test_pipeline_export_csv_rejects_a_foreign_profile(self):
+        run_id = self.store.save_pipeline_result(
+            {
+                "platform": "boss",
+                "jobs": [{"platform_job_id": "boss-1", "title": "BOSS 岗位", "verdict": "match"}],
+                "dropped": [], "total_scraped": 1,
+            },
+            {"platform": "boss"}, profile_id=self.profile_id,
+        )
+        app = Flask(__name__)
+        from webui.results_api import register_results_routes
+        register_results_routes(app, SimpleNamespace(store=self.store, operational_errors=(Exception,)))
+        client = app.test_client()
+
+        response = client.get(
+            f"/api/pipeline-result/export.csv?run_ids={run_id}&profile_id={self.other_profile_id}"
+        )
+
+        self.assertEqual(response.status_code, 404)
+        self.assertNotIn("BOSS 岗位", response.get_data(as_text=True))
+
+    def test_pipeline_export_csv_fallback_branches_respect_profile_id(self):
+        own = self.store.save_pipeline_result(
+            {
+                "platform": "boss",
+                "jobs": [{"platform_job_id": "own-1", "title": "本画像岗位", "verdict": "match"}],
+                "dropped": [], "total_scraped": 1,
+            },
+            {"platform": "boss"}, profile_id=self.profile_id,
+        )
+        foreign = self.store.save_pipeline_result(
+            {
+                "platform": "zhilian",
+                "jobs": [{"platform_job_id": "foreign-1", "title": "别人的岗位", "verdict": "match"}],
+                "dropped": [], "total_scraped": 1,
+            },
+            {"platform": "zhilian"}, profile_id=self.other_profile_id,
+        )
+        # The foreign round is newer; without the profile gate the fallback
+        # branches would export it for this profile.
+        with self.store._connection() as conn:
+            conn.execute(
+                "UPDATE screening_runs SET created_at = '2999-01-01T00:00:00Z' WHERE id = ?",
+                (foreign,),
+            )
+        self.assertNotEqual(own, foreign)
+        app = Flask(__name__)
+        from webui.results_api import register_results_routes
+        register_results_routes(app, SimpleNamespace(store=self.store, operational_errors=(Exception,)))
+        client = app.test_client()
+
+        platform_only = client.get(
+            f"/api/pipeline-result/export.csv?platform=zhilian&profile_id={self.profile_id}"
+        )
+        self.assertEqual(platform_only.status_code, 404, platform_only.get_data(as_text=True))
+        self.assertNotIn("别人的岗位", platform_only.get_data(as_text=True))
+
+        latest = client.get(
+            f"/api/pipeline-result/export.csv?profile_id={self.profile_id}"
+        )
+        self.assertEqual(latest.status_code, 200, latest.get_data(as_text=True))
+        text = latest.get_data(as_text=True)
+        self.assertIn("本画像岗位", text)
+        self.assertNotIn("别人的岗位", text)
+
+    def test_pipeline_export_csv_fails_when_one_run_has_no_result_payload(self):
+        good = self.store.save_pipeline_result(
+            {
+                "platform": "boss",
+                "jobs": [{"platform_job_id": "boss-1", "title": "BOSS 岗位", "verdict": "match"}],
+                "dropped": [], "total_scraped": 1,
+            },
+            {"platform": "boss"}, profile_id=self.profile_id,
+        )
+        # A real screening run that is not a result snapshot: exactly the legacy
+        # failed Track shape whose screen_run_id must never be exported.
+        legacy = self.store.create_screening_run(
+            "legacy-screen-not-a-result", profile_id=self.profile_id,
+            execution_params={"platform": "zhilian"},
+        )["id"]
+        self.store.update_screening_run(legacy, status="partial")
+        app = Flask(__name__)
+        from webui.results_api import register_results_routes
+        register_results_routes(app, SimpleNamespace(store=self.store, operational_errors=(Exception,)))
+        client = app.test_client()
+
+        response = client.get(
+            f"/api/pipeline-result/export.csv?run_ids={good},{legacy}&profile_id={self.profile_id}"
+        )
+
+        self.assertEqual(response.status_code, 409, response.get_data(as_text=True))
+        self.assertNotIn("BOSS 岗位", response.get_data(as_text=True))
+
+    def test_pipeline_export_csv_rejects_explicit_missing_track_signal(self):
+        run_id = self.store.save_pipeline_result(
+            {
+                "platform": "boss",
+                "jobs": [{"platform_job_id": "boss-1", "title": "BOSS 岗位", "verdict": "match"}],
+                "dropped": [], "total_scraped": 1,
+            },
+            {"platform": "boss"}, profile_id=self.profile_id,
+        )
+        app = Flask(__name__)
+        from webui.results_api import register_results_routes
+        register_results_routes(app, SimpleNamespace(store=self.store, operational_errors=(Exception,)))
+        client = app.test_client()
+
+        response = client.get(
+            f"/api/pipeline-result/export.csv?run_ids={run_id}&missing_tracks=zhilian"
+            f"&profile_id={self.profile_id}"
+        )
+
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.get_json()["missing_tracks"], ["zhilian"])
+        self.assertNotIn("BOSS 岗位", response.get_data(as_text=True))
+
     def test_flow_results_endpoint_normalizes_job_platform_to_bound_track(self):
         created = self.client.post("/api/flows", json=self._payload())
         self.assertEqual(created.status_code, 201)
@@ -2144,6 +2290,44 @@ class B096PreflightFlowActionTests(unittest.TestCase):
         )
         run = self.store.get_screening_run(track["scrape_run_id"])
         self.assertEqual(run["execution_params"]["script_params"]["pages"], 3)
+
+    def test_preflight_resume_preserves_frozen_ten_pages(self):
+        flow = self.store.create_flow(
+            profile_id=self.profile_id,
+            selection="boss",
+            start_key="api-preflight-frozen-ten-pages",
+            confirmed_filters={"boss": {"keyword": ["Python"], "city": ["上海"], "pages": 10}},
+        )
+        service = self.app.config["PIPELINE_CONTEXT"].flow_service
+        service.save_track_submission_snapshot(
+            flow_id=flow["id"], platform="boss", profile_id=self.profile_id,
+            snapshot={
+                "script_params": {"keyword": "Python", "city": ["上海"], "pages": 10},
+            },
+        )
+        service.record_preflight_failure(
+            flow_id=flow["id"], platform="boss", profile_id=self.profile_id,
+            error_code="browser_busy", recoverable=True,
+        )
+        lane = self.app.config["PLATFORM_EXECUTION_CAPACITY"]
+        with mock.patch.object(self.context, "activate_run_browser"), \
+                mock.patch.object(
+                    self.context, "check_resume_block", return_value=(True, "", ""),
+                ), mock.patch.object(
+                    lane, "submit", return_value=mock.Mock(),
+                ):
+            response = self.client.post(
+                f"/api/flows/{flow['id']}/tracks/boss/resume",
+                json={"profile_id": self.profile_id},
+            )
+        self.assertEqual(response.status_code, 200, response.get_json())
+        track = next(
+            item for item in self.store.get_flow(flow["id"], profile_id=self.profile_id)["tracks"]
+            if item["platform"] == "boss"
+        )
+        run = self.store.get_screening_run(track["scrape_run_id"])
+        self.assertEqual(run["execution_params"]["script_params"]["pages"], 10)
+        self.assertEqual(run["execution_params"]["frozen_scope"]["pages_per_combination"], 10)
 
     def test_preflight_resume_is_idempotent_and_keeps_sibling_unchanged(self):
         flow = self._seed_paused_preflight_flow()

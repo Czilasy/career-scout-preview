@@ -1271,7 +1271,7 @@ describe("DiscoveryView", () => {
         expect(JSON.parse(String(init?.body))).toEqual({
           platform: "boss",
           profile_id: "profile-1",
-          script_params: { keyword: "Python 后端", city: ["上海"], filters: {} },
+          script_params: { keyword: "Python 后端", city: ["上海"], filters: {}, pages: 3 },
           scope_digest: "sha256:scope-existing",
           profile_summary: "Python 后端候选人",
           profile_facts: {},
@@ -2559,7 +2559,7 @@ describe("DiscoveryView", () => {
     vi.unstubAllGlobals();
   });
 
-  it("isolates Flow navigation in a single-platform view and rehydrates it when All returns", async () => {
+  it("blocks leaving an unfinished all-platform Flow and keeps its Track scene", async () => {
     const fetchMock = oneClickBase({
       "/api/flows/current": () => response({ ok: true, flow: {
         id: "mode-switch-flow", profile_id: "profile-mode-switch", selection: "all", status: "running",
@@ -2580,21 +2580,14 @@ describe("DiscoveryView", () => {
     const wrapper = mount(DiscoveryView, { props: { profileId: "profile-mode-switch" } });
     await flushPromises();
     await flushPromises();
-    const screenButton = () => wrapper.findAll(".step-nav button")[2]!;
-    const taskStateCallCount = () => fetchMock.mock.calls.filter(([url]) => String(url).includes("/api/task-state/")).length;
-    expect(screenButton().attributes("disabled")).toBeUndefined();
-    const beforeSinglePlatform = taskStateCallCount();
-
-    await wrapper.get('[data-testid="platform-segment-boss"]').trigger("click");
+    const bossTab = wrapper.get('[data-testid="platform-segment-boss"]');
+    expect(bossTab.attributes("disabled")).toBeDefined();
+    await bossTab.trigger("click");
     await flushPromises();
-    expect(screenButton().attributes("disabled")).toBeDefined();
-    expect(taskStateCallCount()).toBe(beforeSinglePlatform);
-
-    await wrapper.get('[data-testid="platform-segment-all"]').trigger("click");
-    await flushPromises();
-    await flushPromises();
-    expect(taskStateCallCount()).toBeGreaterThan(beforeSinglePlatform);
-    expect(screenButton().attributes("disabled")).toBeUndefined();
+    // A disabled tab must not erase the all-platform scene or switch the
+    // draft platform underneath a running round.
+    expect(wrapper.find('[data-testid="platform-current-all"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="platform-current-boss"]').exists()).toBe(false);
 
     wrapper.unmount();
     vi.unstubAllGlobals();
@@ -3667,13 +3660,11 @@ describe("DiscoveryView", () => {
     // “全部重抓”只在单平台视图可见：先切到 BOSS 视图再触发。
     await wrapper.get('[data-testid="result-platform-filter-boss"]').trigger("click");
     await flushPromises();
-    await wrapper.get('[data-testid="pending-recrawl"]').trigger("click");
-    await flushPromises();
-
+    // B096 V3 SC-007：没有真实结果轮的岗位只读展示，不出重抓入口，
+    // 也不许拿空 source_run_id 去猜来源。
+    expect(wrapper.find('[data-testid="pending-recrawl"]').exists()).toBe(false);
     const call = fetchMock.mock.calls.find(([url]) => String(url).endsWith("/api/pipeline/recrawl"));
-    expect(call).toBeDefined();
-    // 无 source 证据时 source_run_id 为空串，不是伪造的 id（platform-schema.md 不变式：前端不猜来源）
-    expect(JSON.parse(String(call?.[1]?.body)).source_run_id).toBe("");
+    expect(call).toBeUndefined();
 
     vi.unstubAllGlobals();
   });
@@ -4008,7 +3999,9 @@ describe("DiscoveryView", () => {
       await flushPromises();
 
       // 导出必须按当前结果的 run_id 请求分组 CSV，并触发浏览器下载
-      expect(exportUrl).toBe("/api/pipeline-result/export.csv?run_id=run-lifecycle");
+      expect(exportUrl).toBe(
+        "/api/pipeline-result/export.csv?run_id=run-lifecycle&profile_id=profile-1",
+      );
       expect(createObjectURL).toHaveBeenCalled();
       expect(revokeObjectURL).toHaveBeenCalledWith("blob:export-csv");
     } finally {
@@ -6975,6 +6968,9 @@ describe("DiscoveryView 完成态自动新一轮（025 B078）", () => {
       has_result: true,
       source_run_id: "completed-run",
       status: "completed",
+      // B096 V3: completion is read from the backend result_status, never from
+      // the public task status alias.
+      result_status: "done",
       result: {
         jobs: [{ job_id: "old", title: "旧结果" }],
         dropped: [],

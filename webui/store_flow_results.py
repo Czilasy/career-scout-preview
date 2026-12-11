@@ -5,6 +5,41 @@ from __future__ import annotations
 from webui.store_helpers import _build_pipeline_result_rows, _decode_json, _now
 
 
+RESULT_STATUS_VALUES = ("done", "partial", "scraped_only", "missing", "unknown")
+
+
+def derive_result_status(store, run_id, *, profile_id=None, platform=None) -> str:
+    """Return the result-round completion state for one run.
+
+    This is the single backend derivation used by both the Flow Track payload
+    and /api/latest-pipeline-result.  It never returns null and never raises for
+    a missing/mismatched run: those degrade to ``unknown`` so the UI cannot
+    mistake an unreadable round for a completed one.
+    """
+    if not str(run_id or "").strip():
+        return "missing"
+    try:
+        run = store.get_screening_run(str(run_id))
+    except Exception:  # noqa: BLE001 - projection must stay readable
+        return "unknown"
+    if not run:
+        return "unknown"
+    if str(run.get("record_kind") or "") != "result_snapshot":
+        return "unknown"
+    if profile_id and str(run.get("profile_id") or "") not in ("", str(profile_id)):
+        return "unknown"
+    if platform and str(run.get("platform") or "").lower() not in ("", str(platform).lower()):
+        return "unknown"
+    status = str(run.get("status") or "").strip().lower()
+    if status in {"done", "succeeded"}:
+        return "done"
+    if status == "partial":
+        return "partial"
+    if status == "scraped_only":
+        return "scraped_only"
+    return "unknown"
+
+
 class StoreFlowResultsMixin:
     def get_flow_results(self, flow_id, *, profile_id=None) -> dict:
             """Return result projections strictly scoped to one Flow and Track.
@@ -80,25 +115,59 @@ class StoreFlowResultsMixin:
             ai_screened = False
             result_run_id = track.get("result_run_id")
             if result_run_id:
-                with self._connection() as conn:
-                    self._assert_flow_run(
-                        conn, "screening_runs", result_run_id,
-                        flow["profile_id"], platform,
-                        check_platform=True, flow_id=strict_flow_id,
-                        track_id=track["id"],
-                    )
-                    run = conn.execute(
-                        "SELECT * FROM screening_runs WHERE id = ? AND profile_id = ? "
-                        "AND record_kind = 'result_snapshot'",
-                        (str(result_run_id), str(flow["profile_id"])),
-                    ).fetchone()
-                    if run is not None and str(run["platform"] or platform) == platform:
-                        rows = conn.execute(
-                            "SELECT * FROM screening_results WHERE run_id = ? ORDER BY rowid",
-                            (str(result_run_id),),
-                        ).fetchall()
+                # A deleted or re-owned result round must not break the whole
+                # projection.  Degrade to result_status=unknown and fall through
+                # to the Track's own persisted jobs (B-04 #2).
+                try:
+                    with self._connection() as conn:
+                        self._assert_flow_run(
+                            conn, "screening_runs", result_run_id,
+                            flow["profile_id"], platform,
+                            check_platform=True, flow_id=strict_flow_id,
+                            track_id=track["id"],
+                        )
+                        run = conn.execute(
+                            "SELECT * FROM screening_runs WHERE id = ? AND profile_id = ? "
+                            "AND record_kind = 'result_snapshot'",
+                            (str(result_run_id), str(flow["profile_id"])),
+                        ).fetchone()
+                        if run is not None and str(run["platform"] or platform) == platform:
+                            rows = conn.execute(
+                                "SELECT * FROM screening_results WHERE run_id = ? ORDER BY rowid",
+                                (str(result_run_id),),
+                            ).fetchall()
+                            jobs, dropped = _build_pipeline_result_rows(rows)
+                            ai_screened = True
+                except (KeyError, ValueError):
+                    jobs = []
+                    dropped = []
+                    ai_screened = False
+
+            if not jobs and not dropped and not ai_screened:
+                # A failed Track may already have a completed AI run whose
+                # screening_results contain match/mismatch/uncertain verdicts,
+                # even though no result snapshot was bound.  Project that run
+                # first so source jobs are not all mislabeled as pending.
+                screen_run_id = str(track.get("screen_run_id") or "")
+                if screen_run_id:
+                    try:
+                        with self._connection() as conn:
+                            self._assert_flow_run(
+                                conn, "screening_runs", screen_run_id,
+                                flow["profile_id"], platform,
+                                check_platform=True, flow_id=strict_flow_id,
+                                track_id=track["id"],
+                            )
+                            rows = conn.execute(
+                                "SELECT * FROM screening_results WHERE run_id = ? ORDER BY rowid",
+                                (screen_run_id,),
+                            ).fetchall()
                         jobs, dropped = _build_pipeline_result_rows(rows)
-                        ai_screened = True
+                        ai_screened = bool(jobs or dropped)
+                    except (KeyError, ValueError):
+                        jobs = []
+                        dropped = []
+                        ai_screened = False
 
             if not jobs and not dropped and not ai_screened:
                 source_run_ids = []
@@ -178,6 +247,10 @@ class StoreFlowResultsMixin:
                 "screened_count": screened_count,
                 "can_delete": bool(eligibility.get("can_delete")),
                 "delete_block_reason": eligibility.get("delete_block_reason"),
+                "result_status": derive_result_status(
+                    self, result_run_id,
+                    profile_id=flow.get("profile_id"), platform=platform,
+                ),
                 "message": "未完成 AI 筛选" if unfinished else "",
             }
 

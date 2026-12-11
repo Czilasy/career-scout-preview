@@ -118,6 +118,26 @@ function makeFetchMock(options: StubOptions = {}) {
       return response({ ok: true, platform: "boss", city_mapping_version: 1, cities: [] });
     }
     if (url.endsWith("/api/advanced-settings")) return response(ADVANCED_SETTINGS);
+    if (url.endsWith("/api/search-scope/preview")) {
+      // B096 V3: Flow start now freezes the scope through the shared
+      // submission layer, so the fixture must answer the preview request.
+      const body = JSON.parse(String(init?.body || "{}")) as Record<string, unknown>;
+      return response({
+        ok: true,
+        scope: {
+          platform: body.platform,
+          keywords: body.keywords || [],
+          scope_kind: body.scope_kind || "cities",
+          cities: body.cities || [],
+          pages_per_combination: body.pages_per_combination || 3,
+          combination_count: 1,
+          planned_pages: body.pages_per_combination || 3,
+          task_size: "small",
+          scope_digest: `sha256:package-${String(body.platform)}`,
+        },
+        deduplicated: { keywords: [], cities: [] },
+      });
+    }
     return response({});
   });
 }

@@ -2,6 +2,7 @@
 // 031 B8：deps 形参类型 = discoveryDeps.ts 的 SearchNeeds（跨域依赖契约）。
 import type { Ref } from "vue";
 import type { DiscoveryState } from "./useDiscoveryState";
+import { resetResultRunIds } from "./discoveryResultSource";
 import type { SearchNeeds } from "./discoveryDeps";
 import { computed, nextTick, watch } from "vue";
 import type {
@@ -35,6 +36,7 @@ import {
   singleSelectNextValue,
 } from "../discovery";
 import { setThemePlatform } from "../composables/useTheme";
+import { previewSearchScope } from "./discoverySubmission";
 import { unfinishedRoundStep } from "./useDiscoveryState";
 import {
   useResumeAnalysisFlow,
@@ -294,7 +296,7 @@ const resumeFlow = useResumeAnalysisFlow({
       finishedPartial.value = false;
     }
     recrawlPlatformGuide.value = null;
-    if (!viewingHistory) resultRunIds.value = { boss: "", zhilian: "" };
+    if (!viewingHistory) resetResultRunIds(resultRunIds.value);
     pausedRunId.value = "";
     interruptedRunId.value = "";
     restoredTaskHint.value = "";
@@ -579,16 +581,15 @@ async function refreshScopePreview(): Promise<FrozenSearchScope | null> {
   }
   scopePreviewBusy.value = true;
   try {
-    const data = await settingsApi.previewScope({
+    const data = await previewSearchScope({
       platform: requestPlatform,
       keywords: [...selectedKeywords.value],
-      scope_kind: cityList.value.length ? "cities" : "nationwide",
-      cities: cityList.value.length ? [...cityList.value] : [],
+      cities: [...cityList.value],
       locations: locationDraft.allLocations(requestPlatform, cityList.value),
-      pages_per_combination: pagesValue.value,
+      pages: pagesValue.value,
     });
     if (isStale()) return scopePreview.value;
-    const preview = normalizeScopePreview(data);
+    const preview = normalizeScopePreview({ ok: true, scope: data, deduplicated: { keywords: [], cities: [] } });
     // 只写到发起请求的那个平台槽位：切平台后旧响应不会污染新平台。
     setScopePreviewFor(requestPlatform, preview);
     scopePreviewKey = currentScopePreviewKey();

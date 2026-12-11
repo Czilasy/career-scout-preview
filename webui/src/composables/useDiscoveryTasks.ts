@@ -2,6 +2,7 @@
 // 031 B8：deps 形参类型 = discoveryDeps.ts 的 TasksNeeds（跨域依赖契约）。
 import type { Ref } from "vue";
 import type { DiscoveryState } from "./useDiscoveryState";
+import { resetResultRunIds } from "./discoveryResultSource";
 import type { TasksNeeds } from "./discoveryDeps";
 import { ApiError, apiRequest, errorMessage, settingsApi, userFacingMessage } from "../api";
 import type {
@@ -768,12 +769,22 @@ async function recrawlUncertain(platformOverride?: "boss" | "zhilian") {
     }
     filter = bossCount > 0 ? "boss" : "zhilian";
   }
-  const ids = groups.value.uncertain
+  // B096 V3 SC-007: only jobs owned by a real result round can be re-crawled.
+  // A legacy failed Track without a result snapshot stays read-only.
+  const uncertainJobs = groups.value.uncertain
     .filter((job) => job.platform === filter)
+    .filter((job) => {
+      const owner = String(job._result_run_id || "").trim();
+      return Boolean(owner) && owner === String(resultRunIds.value[filter] || "");
+    });
+  const uncertainRunIds = [...new Set(uncertainJobs
+    .map((job) => String(job._result_run_id || "").trim())
+    .filter(Boolean))];
+  const ids = uncertainJobs
     .map((job) => deps.jobId(job))
     .filter(Boolean);
   if (!ids.length) {
-    deps.notify("没有待确认的岗位", "info");
+    deps.notify("这些岗位没有可重抓的结果轮，历史记录只能查看", "info");
     return;
   }
   if (recrawlBusy.value) return;
@@ -792,8 +803,11 @@ async function recrawlUncertain(platformOverride?: "boss" | "zhilian") {
     const data = await apiRequest<{ task_id: string }>("/api/pipeline/recrawl", {
       method: "POST",
       json: {
-        // 单平台视图按岗位自身来源 run 重抓，不跨平台混合。
-        source_run_id: resultRunIds.value[filter] || pipelineResultRunId.value,
+        // Only the Track's own result round is a valid re-crawl source; a
+        // screen_run_id is never a result round.
+        source_run_id: uncertainRunIds.length === 1
+          ? uncertainRunIds[0]
+          : resultRunIds.value[filter],
         job_ids: ids,
         // 历史轮次必须使用该轮落盘画像，不能把当前工作流画像带入旧轮次；
         // runner 收到空画像后会按 source_run_id 从原轮次恢复。
@@ -1069,12 +1083,11 @@ async function maybeAutoStartNewRound(): Promise<boolean> {
     if (!fetched) return false;  // 无历史轮（全新用户）→ 保持干净 01 页
     // 025 B078：任一平台最新轮为未完成态（暂停/中断/已抓未筛选/未知）→
     // 属"有未完成流程"→ 恢复现场（B068 不变）；全部完成态才自动新一轮。
-    const platformStatuses = Object.values(fetched.platformStatuses ?? {})
+    const platformResultStatuses = Object.values(fetched.platformResultStatuses ?? {})
       .map((s) => String(s ?? ""));
-    const anyUnfinished = platformStatuses.some(
-      (s) => !s || !FULLY_COMPLETED_TASK_STATUSES.has(s),
-    );
-    if (platformStatuses.length && !anyUnfinished) {
+    const anyUnfinished = platformResultStatuses.length === 0
+      || platformResultStatuses.some((s) => s !== "done");
+    if (platformResultStatuses.length && !anyUnfinished) {
       // 上一轮已正常走完、结果已落历史 → 自动「开始新一轮」
       //（复用按钮背后逻辑，不糊脸；想看结论去历史）
       if (!isCurrentRecovery()) return false;
@@ -1177,7 +1190,7 @@ async function resetWorkflowInternal(
   finishedPartial.value = false;
   recrawlPlatformGuide.value = null;
   deps.roundFlow.clearRoundContext();
-  resultRunIds.value = { boss: "", zhilian: "" };
+  resetResultRunIds(resultRunIds.value);
   platformState.setResultPlatform(null);
   setThemePlatform(draftPlatform.value);
   activeCategory.value = "matched";

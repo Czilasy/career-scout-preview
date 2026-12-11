@@ -194,8 +194,11 @@ function fallbackSnapshot(track: FlowPresentationTrack): ApiTaskSnapshot {
 }
 
 function hasVisibleJobs(track: FlowPresentationTrack): boolean {
-  const jobs = (track as Record<string, unknown>).jobs;
-  return Array.isArray(jobs) && jobs.length > 0;
+  const record = track as Record<string, unknown>;
+  const jobs = record.jobs;
+  const dropped = record.dropped;
+  return (Array.isArray(jobs) && jobs.length > 0)
+    || (Array.isArray(dropped) && dropped.length > 0);
 }
 
 /**

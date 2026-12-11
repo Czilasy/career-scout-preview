@@ -1,11 +1,12 @@
 import { computed, getCurrentInstance, onBeforeUnmount, onMounted, reactive, ref, type Ref } from "vue";
-import type { ConditionSnapshotV2, LocationCondition, Platform, PlatformFilterSchema, PlatformFilterValues, UnifiedFilterValues } from "../types";
+import type { ConditionSnapshotV2, FrozenSearchScope, LocationCondition, Platform, PlatformFilterSchema, PlatformFilterValues, UnifiedFilterValues } from "../types";
 import { apiRequest, errorMessage } from "../api";
 import {
   crossPlatformDedupeEnabled,
   type OneClickFilterGroup,
 } from "../components/OneClickScreenDialog.vue";
-import { ACTIVE_TRACK_STATUSES, TERMINAL_TRACK_STATUSES, buildSearchScriptParams, platformLabel } from "../discovery";
+import { ACTIVE_TRACK_STATUSES, TERMINAL_TRACK_STATUSES, platformLabel } from "../discovery";
+import { buildSearchSubmission, preflightSearchSubmission, previewSearchScope, submitSearch, type DiscoveryRequest } from "./discoverySubmission";
 import {
   applyUnifiedToPlatforms,
   applyUnifiedFieldToPlatforms,
@@ -195,22 +196,30 @@ interface ParallelFlowOptions {
    * 本 composable 不认识通知通道，由装配处接到界面；一次主动操作至多回调一次。
    */
   onActionError?: (message: string) => void;
-}
-
-interface ParallelSearchContext {
-  keywords: string[];
-  cities: string[];
-  locations: Partial<Record<Platform, LocationCondition[]>>;
-  profileSummary?: string;
-  profileFacts?: Record<string, unknown>;
-  selection?: ParallelSelection;
-  resumeSemantic?: Record<string, unknown> | null;
+  onScopePreview?: (platform: Platform, preview: FrozenSearchScope) => void;
 }
 
 type ConditionSource = "uninitialized" | "resume" | "restored" | "edited";
 
 interface PrepareDialogOptions {
   isCurrent?: () => boolean;
+}
+
+
+interface ParallelSearchContext {
+  keywords: string[];
+  cities: string[];
+  locations: Partial<Record<Platform, LocationCondition[]>>;
+  pages?: number;
+  profileSummary?: string;
+  profileFacts?: Record<string, unknown>;
+  selection?: ParallelSelection;
+  resumeSemantic?: Record<string, unknown> | null;
+}
+
+interface FrozenParallelScope {
+  digest: string;
+  pages: number;
 }
 
 export function useDiscoveryParallelFlow(options: ParallelFlowOptions) {
@@ -284,6 +293,11 @@ export function useDiscoveryParallelFlow(options: ParallelFlowOptions) {
   // or a user edit has supplied condition state, reopening the dialog must not
   // derive a fresh platform draft from the old resume semantic.
   const conditionSource = ref<ConditionSource>("uninitialized");
+
+  // 提交前门禁：只有 prepareDialog 真正写入了搜索上下文，才允许启动 Flow。
+  // 否则 start() 会建出一条没有任何搜索参数的空 Flow。
+  const hasSearchContext = computed(() => Boolean(searchContext.value));
+
   const flowResultsCache = new Map<string, { flow: ParallelFlowState | null; promise: Promise<FlowResultsProjection | null> }>();
   let pollTimer: ReturnType<typeof setInterval> | null = null;
   let refreshGeneration = 0;
@@ -316,6 +330,7 @@ export function useDiscoveryParallelFlow(options: ParallelFlowOptions) {
     prepareGeneration += 1;
     operationEpoch.invalidate();
     flowResultsCache.clear();
+    clearPreviewedScopes();
     restore(null);
   }
 
@@ -430,6 +445,7 @@ export function useDiscoveryParallelFlow(options: ParallelFlowOptions) {
 
   function resetConditionState(): void {
     prepareGeneration += 1;
+    clearPreviewedScopes();
     for (const field of UNIFIED_FILTER_FIELDS) unifiedValues[field] = [];
     platformValues.boss = {};
     platformValues.zhilian = {};
@@ -507,6 +523,61 @@ export function useDiscoveryParallelFlow(options: ParallelFlowOptions) {
     }
   }
 
+  // 规模提示要在提交前就算对：对话框准备时把两轨范围各预览一次并写回
+  // 各自槽位；start() 只要参数没变就直接复用，不重复请求。
+  const previewedScopes = new Map<Platform, FrozenParallelScope>();
+  let previewedScopeKey = "";
+
+  function scopePreviewKey(context: ParallelSearchContext): string {
+    try {
+      return JSON.stringify({
+        profileId: currentProfileId(),
+        keywords: context.keywords || [],
+        cities: context.cities || [],
+        locations: context.locations || {},
+        pages: Number(context.pages ?? 3) || 3,
+      });
+    } catch {
+      return "unserializable";
+    }
+  }
+
+  function clearPreviewedScopes(): void {
+    previewedScopes.clear();
+    previewedScopeKey = "";
+  }
+
+  async function previewScopes(
+    context: ParallelSearchContext,
+    platforms: Platform[],
+  ): Promise<Map<Platform, FrozenParallelScope>> {
+    const pages = Number(context.pages ?? 3) || 3;
+    const settled = await Promise.allSettled(platforms.map(async (platform) => [
+      platform,
+      await previewSearchScope({
+        platform,
+        keywords: context.keywords || [],
+        cities: context.cities || [],
+        locations: context.locations[platform] || [],
+        pages,
+      }, request as DiscoveryRequest),
+    ] as const));
+    const scopes = new Map<Platform, FrozenParallelScope>();
+    for (const item of settled) {
+      if (item.status !== "fulfilled") continue;
+      const [platform, scope] = item.value;
+      const entry = {
+        digest: scope.scope_digest,
+        pages: scope.pages_per_combination || pages,
+      };
+      scopes.set(platform, entry);
+      previewedScopes.set(platform, entry);
+      options.onScopePreview?.(platform, scope);
+    }
+    previewedScopeKey = scopes.size === platforms.length ? scopePreviewKey(context) : "";
+    return scopes;
+  }
+
   async function prepareDialog(
     values: Partial<Record<Platform, Record<string, string[]>>> = {},
     context?: ParallelSearchContext,
@@ -537,6 +608,14 @@ export function useDiscoveryParallelFlow(options: ParallelFlowOptions) {
       }
     } else {
       syncDrafts(values);
+    }
+    if (context?.selection === "all") {
+      // 预览失败不在这里报错：交给 start() 同一条链去报真实原因。
+      // 只有影响范围的输入变了才重预览，画像文本等无关输入不重复请求。
+      const previewKey = scopePreviewKey(context);
+      const alreadyPreviewed = previewedScopeKey === previewKey
+        && (["boss", "zhilian"] as Platform[]).every((platform) => previewedScopes.has(platform));
+      if (!alreadyPreviewed) await previewScopes(context, ["boss", "zhilian"]);
     }
     return platformGroups;
   }
@@ -645,7 +724,6 @@ export function useDiscoveryParallelFlow(options: ParallelFlowOptions) {
       });
     }, Math.max(250, options.pollIntervalMs || 2000));
   }
-
   async function start(
     selection: ParallelSelection = "all",
     startKey?: string,
@@ -662,6 +740,33 @@ export function useDiscoveryParallelFlow(options: ParallelFlowOptions) {
     loading.value = true;
     error.value = "";
     try {
+      const context = searchContext.value;
+      if (context) {
+        const preflight = await preflightSearchSubmission({
+          platforms,
+          keywords: context.keywords || [],
+          cities: context.cities || [],
+          profileSummary: context.profileSummary || "",
+          profileConfirmed: true,
+          platformEnabled: Object.fromEntries(platforms.map((platform) => [
+            platform,
+            platformSchemas[platform]?.enabled_for_new_tasks !== false,
+          ])),
+        }, request as DiscoveryRequest);
+        if (!preflight.ok) throw new Error(preflight.message || "无法开始本轮");
+      }
+      let scopeByPlatform = new Map<Platform, FrozenParallelScope>();
+      if (context) {
+        const reusable = previewedScopeKey === scopePreviewKey(context)
+          && platforms.every((platform) => previewedScopes.has(platform));
+        scopeByPlatform = reusable
+          ? new Map(platforms.map((platform) => [platform, previewedScopes.get(platform)!]))
+          : await previewScopes(context, platforms);
+        const missing = platforms.filter((platform) => !scopeByPlatform.has(platform));
+        if (missing.length) {
+          throw new Error("搜索范围校验失败，请重新确认后再试");
+        }
+      }
       const crossPlatformDedupe = crossPlatformDedupeEnabled();
       const frozenSnapshot = selection === "all"
         ? (overrides?.snapshot ? validateConditionSnapshot(overrides.snapshot) : createConditionSnapshot())
@@ -688,37 +793,32 @@ export function useDiscoveryParallelFlow(options: ParallelFlowOptions) {
         throw new ParallelFlowStartStaleError(profileId, response.flow);
       }
       flow.value = response.flow;
-      const context = searchContext.value;
       if (context) {
-        await Promise.all((platforms).map(async (platform) => {
+        await Promise.all(platforms.map(async (platform) => {
           if (!isCurrentProfile(profileId, profile.generation)) return;
+          const frozenScope = scopeByPlatform.get(platform);
+          if (!frozenScope) return;
           try {
-            await request(`/api/execute-search`, {
-              method: "POST",
-              json: {
-                profile_id: profileId,
-                flow_id: response.flow.id,
-                platform,
-                script_params: buildSearchScriptParams(
-                  context.keywords || [],
-                  context.cities || [],
-                  context.locations[platform] || [],
-                ),
-                profile_summary: context.profileSummary || "",
-                profile_facts: context.profileFacts || {},
-                auto_screen: true,
-                auto_screen_fields: selection === "all"
-              ? frozenSnapshot?.platformValues[platform] || {}
-              : platformValues[platform],
-                auto_screen_profile: context.profileSummary || "",
-                auto_screen_facts: context.profileFacts || {},
-                cross_platform_dedupe: crossPlatformDedupe,
-              },
-            });
+            await submitSearch(buildSearchSubmission({
+              platform,
+              flowId: response.flow.id,
+              profileId,
+              keywords: context.keywords || [],
+              cities: context.cities || [],
+              locations: context.locations[platform] || [],
+              pages: frozenScope.pages,
+              scopeDigest: frozenScope.digest,
+              profileSummary: context.profileSummary || "",
+              profileFacts: context.profileFacts || {},
+              autoScreen: true,
+              autoScreenFields: selection === "all"
+                ? frozenSnapshot?.platformValues[platform] || {}
+                : platformValues[platform],
+              autoScreenProfile: context.profileSummary || "",
+              autoScreenFacts: context.profileFacts || {},
+              crossPlatformDedupe,
+            }), request as DiscoveryRequest);
           } catch (reason: unknown) {
-            // The API persists the Track failure before returning its error.
-            // Keep the client message safe and let the following refresh read
-            // that durable state instead of replacing it with a local guess.
             error.value = `${platformLabel(platform)}：${errorMessage(
               reason,
               "平台任务提交失败",
@@ -744,7 +844,6 @@ export function useDiscoveryParallelFlow(options: ParallelFlowOptions) {
       loading.value = false;
     }
   }
-
   async function operate(platform: Platform, action: "pause" | "resume" | "stop", target?: { runId: string; mode?: "immediate" | "graceful" }) {
     if (!flow.value) throw new Error("当前没有流程");
     const profileId = currentProfileId();
@@ -959,6 +1058,7 @@ export function useDiscoveryParallelFlow(options: ParallelFlowOptions) {
     hasLiveWorker,
     newRoundLocked,
     canStartNewRound,
+    hasSearchContext,
     canResetNewRound,
     newRoundBlockReason,
     clearFlowError,

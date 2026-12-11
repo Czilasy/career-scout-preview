@@ -439,6 +439,7 @@ describe("useDiscoveryTasks.maybeAutoStartNewRound（026 B078）", () => {
         merged: { ok: true, jobs: [] },
         newer: { platform: "boss" as const, data: { status: "succeeded" } },
         platformStatuses: { boss: "succeeded", zhilian: "succeeded" },
+        platformResultStatuses: { boss: "done", zhilian: "done" },
       })),
     });
     const tasks = useDiscoveryTasks(state, deps);
@@ -455,11 +456,34 @@ describe("useDiscoveryTasks.maybeAutoStartNewRound（026 B078）", () => {
         merged: { ok: true, jobs: [] },
         newer: { platform: "boss" as const, data: { status: "succeeded" } },
         platformStatuses: { boss: "succeeded", zhilian: "succeeded" },
+        platformResultStatuses: { boss: "done", zhilian: "done" },
       })),
     });
     const tasks = useDiscoveryTasks(state, deps);
 
     expect(await tasks.maybeAutoStartNewRound()).toBe(true);
+  });
+
+  it.each([
+    ["partial", { boss: "partial", zhilian: "done" }],
+    ["missing", { boss: "missing", zhilian: "done" }],
+    ["unknown", { boss: "unknown", zhilian: "done" }],
+    ["scraped_only", { boss: "scraped_only", zhilian: "done" }],
+  ])("result_status=%s 不得自动归档或开新一轮", async (_label, platformResultStatuses) => {
+    const state = makeState();
+    const deps = makeDeps({
+      fetchMergedLatestResult: vi.fn(async () => ({
+        merged: { ok: true, jobs: [] },
+        newer: { platform: "boss" as const, data: { status: "succeeded" } },
+        platformResultStatuses,
+      })),
+    });
+    const tasks = useDiscoveryTasks(state, deps);
+
+    expect(await tasks.maybeAutoStartNewRound()).toBe(false);
+    // Never archive/reset the round; it restores the existing scene instead.
+    expect(deps.clearLatestResult).not.toHaveBeenCalled();
+    expect(deps.loadLatestResult).toHaveBeenCalled();
   });
 
   it("T004e: 最新历史轮未完成 → 恢复现场，不重置", async () => {
@@ -555,6 +579,47 @@ describe("useDiscoveryTasks.maybeAutoStartNewRound（026 B078）", () => {
   );
 });
 // 035：未结束任务保护（B086）与后台跑完历史冒泡（B087）
+describe("SC-012 interrupted / 刷新恢复（双平台与单平台同一口径）", () => {
+  it("interrupted 最新轮不自动开新一轮，改为恢复现场", async () => {
+    const state = makeState();
+    const deps = makeDeps({
+      fetchMergedLatestResult: vi.fn(async () => ({
+        merged: { ok: true, jobs: [] },
+        newer: { platform: "boss" as const, data: { status: "interrupted" } },
+        platformStatuses: { boss: "interrupted", zhilian: "interrupted" },
+        platformResultStatuses: { boss: "missing", zhilian: "missing" },
+      })),
+    });
+    const tasks = useDiscoveryTasks(state, deps);
+
+    expect(await tasks.maybeAutoStartNewRound()).toBe(false);
+    expect(deps.clearLatestResult).not.toHaveBeenCalled();
+    expect(deps.loadLatestResult).toHaveBeenCalled();
+  });
+
+  it("刷新恢复：已有结果轮时 latest 结果原样接回，不被中断态改写", async () => {
+    const state = makeState({ resultsPageSeen: ref(true), resultsBootstrapPending: ref(true) });
+    const deps = makeDeps({
+      fetchMergedLatestResult: vi.fn(async () => ({
+        merged: { ok: true, jobs: [{ job_id: "kept" }], dropped: [] },
+        newer: { platform: "boss" as const, data: { status: "interrupted", source_run_id: "kept-run" } },
+        platformResultStatuses: { boss: "partial" },
+      })),
+      loadLatestResult: vi.fn(async () => {
+        state.pipelineResult.value = { ok: true, jobs: [{ job_id: "kept" }], dropped: [] };
+        state.resultLoaded.value = true;
+      }),
+    });
+    const tasks = useDiscoveryTasks(state, deps);
+
+    await tasks.maybeAutoStartNewRound();
+
+    expect(deps.loadLatestResult).toHaveBeenCalled();
+    expect(state.activeStep.value).toBe("results");
+    expect(state.pipelineResult.value?.jobs).toHaveLength(1);
+  });
+});
+
 describe("useDiscoveryTasks.maybeAutoStartNewRound（035 未结束任务保护）", () => {
   beforeEach(() => {
     apiRequestMock.mockReset();
@@ -992,6 +1057,37 @@ describe("useDiscoveryTasks.abandonRound", () => {
       "/api/task/cancel/screen-history-without-snapshot", { method: "POST" },
     );
     expect(state.activeStep.value).toBe("upload");
+  });
+});
+
+describe("useDiscoveryTasks recrawl source identity", () => {
+  beforeEach(() => {
+    apiRequestMock.mockReset();
+  });
+
+  it("uses the uncertain job's own result run instead of a neighboring platform run", async () => {
+    const state = makeState({
+      resultPlatformFilter: ref("boss"),
+      resultRunIds: ref({ boss: "boss-run", zhilian: "zhilian-run" }),
+      pipelineResultRunId: ref("global-run"),
+      groups: computed(() => ({
+        matched: [], uncertain: [
+          { platform: "boss", job_id: "boss-job", verdict: "uncertain", _result_run_id: "boss-run" },
+        ], unmatched: [], dropped: [],
+      })),
+      uncertainByPlatform: computed(() => ({ boss: 1, zhilian: 0 })),
+    });
+    const deps = makeDeps({ jobId: vi.fn((job) => String(job.job_id || "")) });
+    const tasks = useDiscoveryTasks(state, deps);
+    apiRequestMock.mockResolvedValue({ task_id: "recrawl-own-source" });
+
+    await tasks.recrawlUncertain("boss");
+
+    const call = apiRequestMock.mock.calls.find(([url]) => url === "/api/pipeline/recrawl");
+    expect(call?.[1]?.json).toMatchObject({
+      source_run_id: "boss-run",
+      job_ids: ["boss-job"],
+    });
   });
 });
 

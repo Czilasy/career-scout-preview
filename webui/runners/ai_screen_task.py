@@ -447,31 +447,36 @@ def run_ai_screen_task(ctx, task_id, screening_fields, profile_summary, scrape_t
         finalized = True
         from webui.screen_flow import build_round_script_params
         from webui.result_rounds import save_finished_round
-
-        # A Flow result is publishable only when the final whitebox conclusion
-        # is complete.  Keep source jobs visible through the scrape run, but
-        # never create a result snapshot that would make the Track look
-        # AI-screened when the AI evidence is partial, failed, or unverifiable.
-        if frozen_flow_id and _conclusion in {'partial', 'failed', 'unverifiable'}:
-            _failure_code = (
-                'flow_result_incomplete'
-                if _conclusion in {'partial', 'failed'}
-                else 'whitebox_incomplete'
-            )
+        # A partial or unverifiable conclusion still produced a durable,
+        # reviewable result: publish it and let the Track show "完成，但有待确认".
+        # A truly failed AI run keeps the Track failed, but any judged jobs
+        # it already persisted must still be saved as a result round and
+        # shown on page 04 (B-04 / SC-004).
+        ai_run_for_params = ctx.store.get_screening_run(task_id) or {}
+        saved_script_params = build_round_script_params(ctx.store, ai_run_for_params, screening_fields, frozen_platform)
+        source_run_id = save_finished_round(
+            ctx.store, result, saved_script_params,
+            scrape_task_id=scrape_task_id,
+            status='done' if result.get('ok') else 'partial',
+            execution_config=execution_config.to_dict(),
+            platform=frozen_platform,
+            started_at=task.get('started_at'),
+            finished_at=int(time.time() * 1000),
+        )
+        if frozen_flow_id and _conclusion == 'failed':
+            # Close the Track first so the result binding below preserves the
+            # failure fact instead of promoting the Track to done.
             _mark_flow_failure(
                 ctx,
                 task_id,
                 scrape_task_id,
-                _failure_code,
-                'AI 筛选未完成，岗位暂未标记为已筛选',
+                'flow_result_incomplete' if source_run_id else 'flow_result_empty',
+                'AI 筛选中断，已保存部分结果' if source_run_id else 'AI 筛选未生成可展示结果',
                 platform=frozen_platform,
             )
-            result['source_run_id'] = None
-            return
-
-        ai_run_for_params = ctx.store.get_screening_run(task_id) or {}
-        saved_script_params = build_round_script_params(ctx.store, ai_run_for_params, screening_fields, frozen_platform)
-        source_run_id = save_finished_round(ctx.store, result, saved_script_params, scrape_task_id=scrape_task_id, status='done' if result.get('ok') else 'partial', execution_config=execution_config.to_dict(), platform=frozen_platform, started_at=task.get('started_at'), finished_at=int(time.time() * 1000))
+            if not source_run_id:
+                result['source_run_id'] = None
+                return
         if frozen_flow_id and not source_run_id:
             _mark_flow_failure(
                 ctx,

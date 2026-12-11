@@ -20,6 +20,7 @@ from webui.pipeline_exec_status import user_visible_failure_reason
 from webui.result_rounds import save_scraped_only_round
 from webui.task_status import _public_status_for_integrity, _public_task_status
 from webui.task_runners import _iso_epoch_ms
+from webui.store_flow_results import derive_result_status
 from webui.workbench import normalize_job_link
 from webui.whitebox import WhiteboxService
 
@@ -439,6 +440,11 @@ def register_results_routes(app, ctx):
             "source_run_id": payload.get("run_id"),
             "platform": payload.get("platform"),
             "status": payload.get("status", "completed"),
+            "result_status": derive_result_status(
+                ctx.store, str(payload.get("run_id") or ""),
+                profile_id=query_profile_id,
+                platform=payload.get("platform"),
+            ),
             "scrape_task_id": str(payload.get("scrape_task_id") or ""),
             "saved_at": payload.get("saved_at"),
             "started_at": _iso_epoch_ms(payload.get("started_at")),
@@ -501,12 +507,76 @@ def register_results_routes(app, ctx):
         """
         query_platform = request.args.get("platform", "").strip() or None
         query_run_id = request.args.get("run_id", "").strip() or None
-        if query_run_id:
+        query_profile_id = request.args.get("profile_id", "").strip() or None
+        query_run_ids = [item.strip() for item in request.args.get("run_ids", "").split(",") if item.strip()]
+        query_missing_tracks = [
+            item.strip().lower()
+            for item in request.args.get("missing_tracks", "").split(",")
+            if item.strip()
+        ]
+        if query_missing_tracks:
+            # The frontend explicitly reports a displayed platform without a
+            # result round (legacy read-only Track).  Refuse instead of
+            # exporting a silently partial CSV.
+            return jsonify({
+                "error_code": "result_not_found",
+                "user_message": "部分平台结果仅可查看，无法导出",
+                "missing_tracks": query_missing_tracks,
+            }), 409
+        payloads = []
+        if query_run_ids:
+            if len(query_run_ids) > 4:
+                return jsonify({
+                    "error_code": "invalid_request", "user_message": "导出结果数量过多",
+                }), 422
+            for run_id in query_run_ids:
+                try:
+                    run = ctx.store.get_screening_run(run_id)
+                except ctx.operational_errors:
+                    run = None
+                if run is None:
+                    return jsonify({
+                        "error_code": "not_found", "user_message": _MSG_TASK_NOT_FOUND,
+                    }), 404
+                run_owner = str(run.get("profile_id") or "")
+                if query_profile_id and run_owner and run_owner != query_profile_id:
+                    return jsonify({
+                        "error_code": "not_found", "user_message": _MSG_TASK_NOT_FOUND,
+                    }), 404
+                if run["status"] not in ("done", "succeeded", "partial"):
+                    return jsonify({
+                        "error_code": "result_not_ready", "user_message": "结果尚未完成，暂无法导出",
+                    }), 409
+                if query_platform and query_platform != run.get("platform"):
+                    return jsonify({
+                        "error_code": "run_platform_conflict", "user_message": "run_id 与 platform 不一致",
+                    }), 409
+                payload = ctx.store.load_latest_pipeline_result(
+                    run_id, profile_id=query_profile_id)
+                if payload is None:
+                    # A track without a real result snapshot (for example a legacy
+                    # failed track whose screen_run_id is not a result round) must
+                    # fail explicitly instead of silently exporting a partial CSV.
+                    return jsonify({
+                        "error_code": "result_not_found",
+                        "user_message": "该轨道结果已失效，请刷新后重试",
+                    }), 409
+                payloads.append(payload)
+            if not payloads:
+                return jsonify({
+                    "error_code": "not_found", "user_message": "暂无可导出的结果",
+                }), 404
+        elif query_run_id:
             try:
                 run = ctx.store.get_screening_run(query_run_id)
             except ctx.operational_errors:
                 run = None
             if run is None:
+                return jsonify({
+                    "error_code": "not_found", "user_message": _MSG_TASK_NOT_FOUND,
+                }), 404
+            run_owner = str(run.get("profile_id") or "")
+            if query_profile_id and run_owner and run_owner != query_profile_id:
                 return jsonify({
                     "error_code": "not_found", "user_message": _MSG_TASK_NOT_FOUND,
                 }), 404
@@ -520,17 +590,20 @@ def register_results_routes(app, ctx):
                     "error_code": "run_platform_conflict",
                     "user_message": "run_id 与 platform 不一致",
                 }), 409
-            payload = ctx.store.load_latest_pipeline_result(query_run_id)
+            payloads = [ctx.store.load_latest_pipeline_result(
+                query_run_id, profile_id=query_profile_id)]
         elif query_platform:
-            payload = ctx.store.load_latest_pipeline_result_for_platform(query_platform)
+            payloads = [ctx.store.load_latest_pipeline_result_for_platform(
+                query_platform, profile_id=query_profile_id)]
         else:
-            payload = ctx.store.load_latest_pipeline_result()
-        if payload is None:
+            payloads = [ctx.store.load_latest_pipeline_result(
+                profile_id=query_profile_id)]
+        payloads = [payload for payload in payloads if payload is not None]
+        if not payloads:
             return jsonify({
                 "error_code": "not_found", "user_message": "暂无可导出的结果",
             }), 404
 
-        result = payload["result"]
         columns = [
             "title", "company", "salary", "location", "experience", "degree",
             "reason", "job_link",
@@ -548,24 +621,22 @@ def register_results_routes(app, ctx):
                     key: boss.csv_safe_cell(row.get(key, "")) for key in columns
                 })
 
-        matched_rows = [
-            {
+        matched_rows = []
+        dropped_rows = []
+        for payload in payloads:
+            result = payload["result"]
+            matched_rows.extend({
                 **job,
                 "reason": "",
                 "job_link": job.get("canonical_url") or job.get("source_url") or "",
-            }
-            for job in (result.get("jobs") or []) if isinstance(job, dict)
-        ]
-        dropped_rows = [
-            {
+            } for job in (result.get("jobs") or []) if isinstance(job, dict))
+            dropped_rows.extend({
                 **job,
                 "job_link": job.get("canonical_url") or job.get("source_url") or "",
-            }
-            for job in (result.get("dropped") or []) if isinstance(job, dict)
-        ]
+            } for job in (result.get("dropped") or []) if isinstance(job, dict))
         _write_section("匹配：", matched_rows)
         _write_section("不匹配：", dropped_rows)
-        platform_label = payload.get("platform") or "all"
+        platform_label = "all" if len(payloads) > 1 else (payloads[0].get("platform") or "all")
         return app.response_class(
             "\ufeff" + buffer.getvalue(),
             mimetype="text/csv",

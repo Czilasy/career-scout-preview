@@ -57,6 +57,7 @@ import { setThemePlatform } from "../composables/useTheme";
 import type { MergedLatestResult, FlowTaskLine } from "./useDiscoveryState";
 import { hasLiveTaskState as hasLiveTaskStateInTrunk, unfinishedRoundStep, type StepId } from "./useDiscoveryState";
 import { useDiscoverySceneState } from "./useDiscoverySceneState";
+import { annotateResultRunSource, resetResultRunIds, setResultRunId } from "./discoveryResultSource";
 import type { SceneIdentity } from "../types";
 
 type CurrentFlowResultsFetcher = (flowId: string) => Promise<{
@@ -296,9 +297,20 @@ async function applyFetchedLatestResult(
   // 重抓任务恢复：结果已加载供 04 查看，但 03 页应显示重抓自身进度，
   // 不伪造"上次已完成"快照。
   if (opts?.skipTerminalSnapshot) return;
-  const snapshotStatus = (newer.data.status === "completed_with_pending" || newer.data.status === "partial")
-    ? "completed_with_pending"
-    : "completed";
+  // B096 V3 T014: the 03 panel's "完成，但有待确认" comes from the backend
+  // result round status (result_status), never from the Track status.
+  // Only a partial result round is "完成，但有待确认"; a missing/unknown round
+  // must never be promoted to completed by the legacy status alias.
+  const resultStatus = String(newer.data.result_status || "").trim();
+  const snapshotStatus = resultStatus
+    ? resultStatus === "partial"
+      ? "completed_with_pending"
+      : resultStatus === "done" || resultStatus === "scraped_only"
+        ? "completed"
+        : "unknown"
+    : (newer.data.status === "completed_with_pending" || newer.data.status === "partial")
+      ? "completed_with_pending"
+      : "completed";
   const flowTracks = Array.isArray((merged as PipelineResult & { flow_tracks?: unknown[] }).flow_tracks)
     ? (merged as PipelineResult & { flow_tracks?: Array<Record<string, unknown>> }).flow_tracks || []
     : [];
@@ -468,6 +480,8 @@ async function fetchMergedLatestResult(): Promise<MergedLatestResult | null> {
       scrape_task_id?: string;
       round_context?: Partial<RoundContext> | null;
       integrity?: PipelineResult["integrity"];
+      // B096 V3：结果轮完成度由后端唯一派生，前端只读。
+      result_status?: string;
       // 043：该轮是否已消费过"一次性提醒"（启动恢复闸门依据）。
       notice_sent?: boolean;
     }>(`/api/latest-pipeline-result${query}`);
@@ -487,7 +501,7 @@ async function fetchMergedLatestResult(): Promise<MergedLatestResult | null> {
 
     // 每个岗位标记来源 run（单岗位补抓/单 JD 动作需要定位来源）。
     for (const part of parts) {
-      resultRunIds.value[part.platform] = part.data.source_run_id || "";
+      setResultRunId(resultRunIds.value, part.platform, part.data.source_run_id || "", { clearOthers: true });
       if (!hasLiveTaskState()) {
         deps.roundFlow.registerRoundContext(part.platform, part.data.round_context);
       }
@@ -496,7 +510,7 @@ async function fetchMergedLatestResult(): Promise<MergedLatestResult | null> {
         if (!Array.isArray(list)) continue;
         for (const job of list) {
           if (job && typeof job === "object") {
-            (job as JobItem)._result_run_id = runId;
+            annotateResultRunSource(job, runId);
             // 兼容旧快照缺 platform 字段：按查询平台回填（后端权威优先）。
             if (!(job as JobItem).platform) (job as JobItem).platform = part.platform;
           }
@@ -542,10 +556,12 @@ async function fetchMergedLatestResult(): Promise<MergedLatestResult | null> {
     }
     // 025 B078：暴露各平台最新轮状态（完成态判定用；无该平台轮则缺省）
     const platformStatuses: Partial<Record<"boss" | "zhilian", string>> = {};
+    const platformResultStatuses: Partial<Record<"boss" | "zhilian", string>> = {};
     for (const part of parts) {
       platformStatuses[part.platform] = String(part.data.status ?? "");
+      platformResultStatuses[part.platform] = String(part.data.result_status || "unknown");
     }
-    return { merged, newer, platformStatuses };
+    return { merged, newer, platformStatuses, platformResultStatuses };
   } catch (error) {
     deps.notify(errorMessage(error, "上次结果暂时无法恢复"), "warning");
     return null;
@@ -598,14 +614,15 @@ async function fetchCurrentFlowResult(
     const jobs = Array.isArray(track.jobs) ? track.jobs as JobItem[] : [];
     const dropped = Array.isArray(track.dropped) ? track.dropped as JobItem[] : [];
     const resultRunId = String(track.result_run_id || "");
-    // Each platform owns its result source.  Keep the result id separate from
-    // scrape/screen task ids so feedback and recrawl never fall back to a
-    // neighboring Flow's latest run.
-    nextResultRunIds[platform] = resultRunId;
+    // Only a real result round is exportable/recrawlable.  A legacy failed
+    // Track with no result snapshot keeps its jobs read-only; the job-level
+    // source still points at its own screen/scrape run for display, but the
+    // platform slot stays empty so export never silently includes it.
+    setResultRunId(nextResultRunIds, platform, resultRunId);
     const sourceRunId = resultRunId || String(track.screen_run_id || track.scrape_run_id || "");
     for (const list of [jobs, dropped]) {
       for (const job of list) {
-        if (job && typeof job === "object") job._result_run_id = sourceRunId;
+        if (job && typeof job === "object") annotateResultRunSource(job, sourceRunId);
       }
     }
     return {
@@ -617,6 +634,7 @@ async function fetchCurrentFlowResult(
         scrape_task_id: String(track.scrape_run_id || ""),
         screen_run_id: String(track.screen_run_id || ""),
         status: String(track.status || payload.status || ""),
+        result_status: String(track.result_status || "unknown"),
         result: {
           jobs,
           dropped,
@@ -670,7 +688,14 @@ async function fetchCurrentFlowResult(
     screenRunId: String(part.track.screen_run_id || part.track.result_run_id || ""),
   }));
   // 提交点：只有仍然新鲜的响应才允许改写结果来源；过期响应整条留给调用方丢弃。
-  if (isStillCurrent()) resultRunIds.value = nextResultRunIds;
+  if (isStillCurrent()) {
+    resetResultRunIds(resultRunIds.value);
+    for (const platform of ["boss", "zhilian"] as const) {
+      if (nextResultRunIds[platform]) {
+        setResultRunId(resultRunIds.value, platform, nextResultRunIds[platform]);
+      }
+    }
+  }
   if (!metadataPart) {
     return {
       merged,
@@ -685,6 +710,10 @@ async function fetchCurrentFlowResult(
     merged,
     newer: { platform: metadataPart.platform, data: metadataPart.data },
     platformStatuses: Object.fromEntries(parts.map((part) => [part.platform, part.data.status || ""])),
+    platformResultStatuses: Object.fromEntries(parts.map((part) => [
+      part.platform,
+      String((part.track as Record<string, unknown>).result_status || "unknown"),
+    ])),
     flowTaskLines,
   };
 }
@@ -757,6 +786,15 @@ function enterHistoryRound(detail: HistoryRoundDetail) {
     ...(detail.result || {}),
     integrity: detail.integrity || detail.result?.integrity || null,
   };
+  // History rounds that own a real result run must carry that source on every
+  // job, otherwise "全部重抓" cannot tell a recrawlable round from a legacy
+  // read-only failed Track.
+  for (const list of [pipelineResult.value.jobs, pipelineResult.value.dropped]) {
+    if (!Array.isArray(list)) continue;
+    for (const job of list) {
+      if (job && typeof job === "object") annotateResultRunSource(job, detail.source_run_id || "");
+    }
+  }
   resultEpoch.value += 1;
   const historyGroups = partitionPipelineResult(detail.result || {});
   activeCategory.value = historyGroups.matched.length ? "matched"
@@ -764,7 +802,7 @@ function enterHistoryRound(detail: HistoryRoundDetail) {
     : historyGroups.unmatched.length ? "unmatched"
     : "dropped";
   pipelineResultRunId.value = detail.source_run_id || "";
-  resultRunIds.value[detail.platform] = detail.source_run_id || "";
+  setResultRunId(resultRunIds.value, detail.platform, detail.source_run_id || "", { clearOthers: true });
   resultPlatformFilter.value = detail.platform;
   // 历史轮次与顶部平台开关/品牌色绑定：BOSS 历史进 BOSS 模式，智联历史进智联模式。
   // 只改"结果平台 + 品牌色"用于展示；草稿平台保持当前轮自己的值（不改写）。
@@ -824,7 +862,7 @@ async function returnToLatest(): Promise<StepId | null> {
     pipelineResultRunId.value = "";
     resultLoaded.value = false;
     platformState.setResultPlatform(null);
-    resultRunIds.value = { boss: "", zhilian: "" };
+    resetResultRunIds(resultRunIds.value);
     resultEpoch.value += 1;
     currentRoundStatus.value = "";
     // 没有可恢复结果时也要回到当前轮平台，不能把历史轮的品牌色留在新轮页面。
@@ -877,11 +915,41 @@ async function exportResultCsv() {
   if (exportBusy.value) return;
   exportBusy.value = true;
   try {
-    // 优先按当前结果的 run_id 导出，与结果页展示完全同源
-    const query = pipelineResultRunId.value
-      ? `?run_id=${encodeURIComponent(pipelineResultRunId.value)}`
+    // A Flow result may contain one result snapshot per platform. Export both
+    // track-owned snapshots so the CSV matches the current merged result page.
+    const flowRunIds = [...new Set([resultRunIds.value.boss, resultRunIds.value.zhilian]
+      .map((value) => String(value || "").trim())
+      .filter(Boolean))];
+    const query = flowRunIds.length > 1
+      ? `?run_ids=${flowRunIds.map(encodeURIComponent).join(",")}`
+      : flowRunIds.length === 1
+        ? `?run_id=${encodeURIComponent(flowRunIds[0])}`
+        : pipelineResultRunId.value
+          ? `?run_id=${encodeURIComponent(pipelineResultRunId.value)}`
+          : "";
+    // SC-006: the export set must equal the 04 display set.  A platform that is
+    // visible on 04 but has no result round (legacy failed Track) cannot be
+    // exported; send an explicit signal so the backend refuses instead of
+    // silently returning a partial CSV.
+    const displayedPlatforms = new Set<string>();
+    for (const list of [pipelineResult.value?.jobs, pipelineResult.value?.dropped]) {
+      if (!Array.isArray(list)) continue;
+      for (const job of list) {
+        const platform = String(job?.platform || "");
+        if (platform) displayedPlatforms.add(platform);
+      }
+    }
+    const missingTracks = flowRunIds.length
+      ? [...displayedPlatforms].filter((platform) => (platform === "boss" || platform === "zhilian")
+        && !String(resultRunIds.value[platform] || "").trim())
+      : [];
+    const missingQuery = missingTracks.length
+      ? `${query ? "&" : "?"}missing_tracks=${missingTracks.map(encodeURIComponent).join(",")}`
       : "";
-    const response = await fetch(`/api/pipeline-result/export.csv${query}`, {
+    const profileQuery = deps.props.profileId
+      ? `${query || missingQuery ? "&" : "?"}profile_id=${encodeURIComponent(deps.props.profileId)}`
+      : "";
+    const response = await fetch(`/api/pipeline-result/export.csv${query}${missingQuery}${profileQuery}`, {
       credentials: "same-origin",
     });
     if (!response.ok) {

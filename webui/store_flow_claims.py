@@ -523,6 +523,67 @@ class StoreFlowClaimsMixin:
                 )
                 return self._flow_from_id(conn, flow_id)
 
+    def bind_flow_track_result_preserving_status(
+            self,
+            flow_id,
+            platform,
+            *,
+            profile_id=None,
+            result_run_id,
+        ) -> dict:
+            """Bind a result snapshot to a failed Track without changing status.
+
+            A failed AI run may still have persisted judged jobs.  The result
+            round must be visible and exportable, but the Track must keep the
+            failure fact so page 03 continues to report it.
+            """
+            flow_id = self._flow_required_id(flow_id, "flow_id")
+            platform = self._flow_platform(platform)
+            result_run_id = self._flow_required_id(result_run_id, "result_run_id")
+            with self._connection() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                flow = conn.execute(
+                    "SELECT * FROM flows WHERE id = ?", (flow_id,)
+                ).fetchone()
+                if flow is None or (
+                    profile_id is not None and str(flow["profile_id"]) != str(profile_id)
+                ):
+                    raise KeyError(flow_id)
+                track = conn.execute(
+                    "SELECT * FROM flow_tracks WHERE flow_id = ? AND platform = ?",
+                    (flow_id, platform),
+                ).fetchone()
+                if track is None:
+                    raise KeyError(f"{flow_id}:{platform}")
+                if str(track["status"] or "") not in {"failed"}:
+                    raise FlowConflictError("仅失败轨可保留状态绑定结果")
+                existing_result = str(track["result_run_id"] or "")
+                if existing_result and existing_result != result_run_id:
+                    raise FlowConflictError("已结束的平台运行线不能改绑另一份结果")
+                self._assert_flow_run(
+                    conn, "screening_runs", result_run_id,
+                    flow["profile_id"], platform,
+                    check_platform=True, flow_id=flow_id,
+                    track_id=track["id"],
+                )
+                row = conn.execute(
+                    "SELECT record_kind FROM screening_runs WHERE id = ?",
+                    (result_run_id,),
+                ).fetchone()
+                if row is None or row["record_kind"] != "result_snapshot":
+                    raise ValueError("result run is not a result snapshot")
+                timestamp = _now()
+                conn.execute(
+                    "UPDATE flow_tracks SET result_run_id = ?, updated_at = ? "
+                    "WHERE flow_id = ? AND platform = ?",
+                    (result_run_id, timestamp, flow_id, platform),
+                )
+                conn.execute(
+                    "UPDATE flows SET updated_at = ? WHERE id = ?",
+                    (timestamp, flow_id),
+                )
+                return self._flow_from_id(conn, flow_id)
+
     def list_flows(self, profile_id, *, include_legacy=True) -> list[dict]:
             profile_id = self._flow_required_id(profile_id, "profile_id")
             with self._connection() as conn:

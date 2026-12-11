@@ -1396,6 +1396,32 @@ describe("trackHasDeliveredResult 按真实载荷形状判交付（SPEC 046 v2 D
     expect(trackHasDeliveredResult(interruptedWithPartial)).toBe(true);
   });
 
+  it("只有 dropped 的失败轨也算交付（jobs 与 dropped 都是岗位）", () => {
+    const droppedOnly = {
+      id: "t-zhilian",
+      platform: "zhilian",
+      status: "failed",
+      stage: "ai",
+      result_run_id: null,
+      jobs: [],
+      dropped: [{ job_id: "z1" }],
+    } as unknown as FlowPresentationTrack;
+    expect(trackHasDeliveredResult(droppedOnly)).toBe(true);
+  });
+
+  it("失败且零岗位的线不算交付", () => {
+    const failedEmpty = {
+      id: "t-boss",
+      platform: "boss",
+      status: "failed",
+      stage: "ai",
+      result_run_id: null,
+      jobs: [],
+      dropped: [],
+    } as unknown as FlowPresentationTrack;
+    expect(trackHasDeliveredResult(failedEmpty)).toBe(false);
+  });
+
   it("既没有结果快照也没有可见岗位的线不算交付", () => {
     const empty = {
       id: "t-boss",

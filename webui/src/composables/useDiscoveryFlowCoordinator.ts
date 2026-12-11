@@ -114,6 +114,13 @@ export function useDiscoveryFlowCoordinator(options: DiscoveryFlowCoordinatorOpt
   });
 
   function selectParallelMode(selection: "all" | Platform): void {
+    // The disabled tab is a visual affordance, not the gate. Programmatic and
+    // keyboard paths must also refuse to leave an unfinished all-platform round.
+    if (selection !== "all" && flow.flow.value?.selection === "all"
+      && flow.hasUnfinishedRound.value) {
+      options.notify("本轮仍在进行，结束当前流程后才能切换平台", "warning");
+      return;
+    }
     const leavingAllFlow = selection !== "all" && flow.flow.value?.selection === "all";
     userModeIntent += 1;
     invalidate();
@@ -542,6 +549,7 @@ export function useDiscoveryFlowCoordinator(options: DiscoveryFlowCoordinatorOpt
         },
         profileSummary: state.profileSummary.value,
         profileFacts: state.profileFacts.value,
+        pages: state.pagesValue.value,
       });
     } catch {
       return "dialog-input-unserializable";
@@ -571,6 +579,7 @@ export function useDiscoveryFlowCoordinator(options: DiscoveryFlowCoordinatorOpt
           boss: state.locationDraft.allLocations("boss", state.cityList.value),
           zhilian: state.locationDraft.allLocations("zhilian", state.cityList.value),
         },
+        pages: state.pagesValue.value,
         profileSummary: state.profileSummary.value,
         profileFacts: state.profileFacts.value,
         selection: "all",
@@ -602,8 +611,15 @@ export function useDiscoveryFlowCoordinator(options: DiscoveryFlowCoordinatorOpt
   }
 
   watch(state.oneClickOpen, (open) => {
-    if (open) prepareParallelDialog();
-    else invalidateDialogPreparation();
+    if (open) {
+      prepareParallelDialog();
+      return;
+    }
+    invalidateDialogPreparation();
+    // 对话框关闭就是下一次提交意图的起点：上一次的错误
+    // 不能把下一次的“确认”永久禁用。
+    parallelMappingError.value = "";
+    conditionSnapshot.value = flow.createConditionSnapshot();
   });
   watch(
     [
@@ -614,9 +630,15 @@ export function useDiscoveryFlowCoordinator(options: DiscoveryFlowCoordinatorOpt
       state.profileSummary,
       state.profileFacts,
       state.draftPlatform,
+      state.pagesValue,
     ],
     () => {
-      if (state.oneClickOpen.value && parallelDialogPreparing.value) invalidateDialogPreparation();
+      if (!state.oneClickOpen.value) return;
+      // 输入变了，旧上下文就不能再用：作废在飞的准备，立即按新输入
+      // 重新准备（重新预览两轨范围）。重准备期间确认按钮仍被
+      // parallelDialogPreparing 挡住，不会拿旧参数发出去。
+      if (parallelDialogPreparing.value) invalidateDialogPreparation();
+      prepareParallelDialog();
     },
     { deep: true },
   );
@@ -646,6 +668,14 @@ export function useDiscoveryFlowCoordinator(options: DiscoveryFlowCoordinatorOpt
     if (parallelStartBlockedNotice.value) {
       parallelMappingError.value = parallelStartBlockedNotice.value;
       options.notify(parallelStartBlockedNotice.value, "warning");
+      return;
+    }
+    // 搜索上下文没有落地就不能建 Flow：否则会先建出一条空 Flow，
+    // 再由 execute-search 的后端门禁报错，比单平台晚一步。
+    if (!flow.hasSearchContext.value) {
+      const message = "平台筛选条件尚未就绪，请重新打开并确认后再试";
+      parallelMappingError.value = message;
+      options.notify(message, "warning");
       return;
     }
     const requestIntent = intent;

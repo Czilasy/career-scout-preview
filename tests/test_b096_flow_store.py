@@ -306,6 +306,47 @@ class B096FlowStoreTests(unittest.TestCase):
         self.assertEqual(payload["screened_count"], 0)
         self.assertEqual(zhilian["jobs"], [])
 
+    def test_flow_results_project_ai_verdicts_from_failed_track_screen_run(self):
+        flow = self.store.create_flow(
+            profile_id=self.profile_one,
+            selection="all",
+            start_key="results-screen-projection-1",
+            confirmed_filters={"boss": {}, "zhilian": {}},
+        )
+        screen_run_id = self.store.create_screening_run(
+            "screen-projection-boss",
+            profile_id=self.profile_one,
+            execution_params={"platform": "boss", "flow_id": flow["id"]},
+        )["id"]
+        self.store.update_screening_run(screen_run_id, status="partial")
+        self.store.save_screening_verdicts(screen_run_id, {
+            "match-1": {"verdict": "match", "reason": "匹配"},
+            "drop-1": {"verdict": "not_match", "reason": "不匹配"},
+            "pending-1": {"verdict": "uncertain", "reason": "待人工确认"},
+        })
+        self.store.insert_pending_result(
+            screen_run_id, "pending-1", failure_stage="ai_fine",
+            ai_payload_json={"reason": "待人工确认"}, failed_code="uncertain_verdict",
+        )
+        self.store.bind_flow_track_runs(
+            flow["id"], "boss", profile_id=self.profile_one,
+            screen_run_id=screen_run_id,
+        )
+        self.store.update_flow_track(
+            flow["id"], "boss", profile_id=self.profile_one,
+            status="failed", stage="ai", error_code="flow_result_incomplete",
+        )
+
+        payload = self.store.get_flow_results(flow["id"], profile_id=self.profile_one)
+        boss = next(track for track in payload["tracks"] if track["platform"] == "boss")
+        self.assertTrue(boss["ai_screened"])
+        self.assertEqual(boss["screened_count"], 2)
+        verdicts = {job["platform_job_id"]: job["verdict"] for job in boss["jobs"]}
+        self.assertEqual(verdicts["match-1"], "match")
+        self.assertEqual(verdicts["drop-1"], "not_match")
+        self.assertEqual(verdicts["pending-1"], "uncertain")
+        self.assertEqual(boss["message"], "")
+
     def test_flow_results_use_only_bound_snapshot_and_deduplicate_within_track(self):
         flow = self.store.create_flow(
             profile_id=self.profile_one,
@@ -345,6 +386,105 @@ class B096FlowStoreTests(unittest.TestCase):
         self.assertTrue(boss["ai_screened"])
         self.assertEqual(boss["screened_count"], 1)
         self.assertEqual(payload["screened_count"], 1)
+
+    def _result_status_flow(self, start_key):
+        flow = self.store.create_flow(
+            profile_id=self.profile_one,
+            selection="all",
+            start_key=start_key,
+            confirmed_filters={"boss": {}, "zhilian": {}},
+        )
+        return flow
+
+    def _bind_snapshot(self, flow, platform, status):
+        run_id = self.store.save_pipeline_result(
+            {
+                "platform": platform,
+                "jobs": [{"platform_job_id": f"{platform}-1", "title": "t", "verdict": "match"}],
+                "dropped": [], "total_scraped": 1,
+            },
+            {"platform": platform},
+            profile_id=self.profile_one,
+            execution_params={"platform": platform, "flow_id": flow["id"]},
+        )
+        if status != "done":
+            # save_pipeline_result already writes a done snapshot; test the other
+            # completion values by editing the durable row directly.
+            with self.store._connection() as conn:
+                conn.execute(
+                    "UPDATE screening_runs SET status = ? WHERE id = ?", (status, run_id),
+                )
+        self.store.bind_flow_track_runs(
+            flow["id"], platform, profile_id=self.profile_one, result_run_id=run_id,
+        )
+        return run_id
+
+    def test_result_status_covers_all_five_values_and_is_never_null(self):
+        flow = self._result_status_flow("result-status-values")
+        self._bind_snapshot(flow, "boss", "done")
+        payload = self.store.get_flow_results(flow["id"], profile_id=self.profile_one)
+        boss = next(t for t in payload["tracks"] if t["platform"] == "boss")
+        zhilian = next(t for t in payload["tracks"] if t["platform"] == "zhilian")
+        self.assertEqual(boss["result_status"], "done")
+        self.assertEqual(zhilian["result_status"], "missing")
+        self.assertIsNotNone(zhilian["result_status"])
+
+        self._finish_flow(flow)
+        flow2 = self._result_status_flow("result-status-partial")
+        self._bind_snapshot(flow2, "boss", "partial")
+        boss2 = next(
+            t for t in self.store.get_flow_results(flow2["id"], profile_id=self.profile_one)["tracks"]
+            if t["platform"] == "boss"
+        )
+        self.assertEqual(boss2["result_status"], "partial")
+
+        self._finish_flow(flow2)
+        flow3 = self._result_status_flow("result-status-scraped")
+        self._bind_snapshot(flow3, "boss", "scraped_only")
+        boss3 = next(
+            t for t in self.store.get_flow_results(flow3["id"], profile_id=self.profile_one)["tracks"]
+            if t["platform"] == "boss"
+        )
+        self.assertEqual(boss3["result_status"], "scraped_only")
+
+    def test_result_status_degrades_to_unknown_for_a_missing_result_round(self):
+        flow = self._result_status_flow("result-status-deleted")
+        # A bound id whose row is not a result snapshot (deleted round re-used
+        # id, or an AI/screen run) must degrade to unknown, never raise.
+        screen_id = self.store.create_screening_run(
+            "result-status-deleted-run", profile_id=self.profile_one,
+            execution_params={"platform": "boss", "flow_id": flow["id"]},
+        )["id"]
+        self.store.update_screening_run(screen_id, status="partial")
+        with self.store._connection() as conn:
+            conn.execute(
+                "UPDATE flow_tracks SET result_run_id = ? WHERE flow_id = ? AND platform = 'boss'",
+                (screen_id, flow["id"]),
+            )
+        payload = self.store.get_flow_results(flow["id"], profile_id=self.profile_one)
+        boss = next(t for t in payload["tracks"] if t["platform"] == "boss")
+        self.assertEqual(boss["result_status"], "unknown")
+        self.assertEqual(boss["jobs"], [])
+
+    def test_result_status_degrades_to_unknown_when_owned_by_another_profile(self):
+        flow = self._result_status_flow("result-status-foreign")
+        run_id = self.store.save_pipeline_result(
+            {
+                "platform": "boss",
+                "jobs": [{"platform_job_id": "boss-x", "title": "x", "verdict": "match"}],
+                "dropped": [], "total_scraped": 1,
+            },
+            {"platform": "boss"},
+            profile_id=self.profile_two,
+        )
+        with self.store._connection() as conn:
+            conn.execute(
+                "UPDATE flow_tracks SET result_run_id = ? WHERE flow_id = ? AND platform = 'boss'",
+                (run_id, flow["id"]),
+            )
+        payload = self.store.get_flow_results(flow["id"], profile_id=self.profile_one)
+        boss = next(t for t in payload["tracks"] if t["platform"] == "boss")
+        self.assertEqual(boss["result_status"], "unknown")
 
     def test_finish_flow_task_binds_partial_snapshot_and_releases_new_round_gate(self):
         flow = self.store.create_flow(

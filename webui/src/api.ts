@@ -3,8 +3,6 @@ import type {
   ExecutionSelection,
   ExecutionSettings,
   ModeSelectionResponse,
-  ScopePreviewRequest,
-  ScopePreviewResponse,
   IntegritySnapshot,
 } from "./types";
 import { ERROR_MESSAGES } from "./errorCodes";
@@ -198,11 +196,8 @@ export function fetchWhiteboxReport(
 }
 
 export const settingsApi = {
-  previewScope(payload: ScopePreviewRequest) {
-    return apiRequest<ScopePreviewResponse>("/api/search-scope/preview", {
-      method: "POST", json: payload,
-    });
-  },
+  // B096 V3 SC-001: /api/search-scope/preview has exactly one production call
+  // site, owned by composables/discoverySubmission.ts.
   getAdvancedSettings() {
     return apiRequest<AdvancedSettingsState>("/api/advanced-settings");
   },

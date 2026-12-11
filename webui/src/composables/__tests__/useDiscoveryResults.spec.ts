@@ -159,6 +159,26 @@ describe("useDiscoveryResults latest platform identity", () => {
     expect(state.screenSnapshot.value?.error).toBe("未完成 AI 筛选");
   });
 
+  it("annotates history-round jobs with that round so recrawl uses the real result run", async () => {
+    const state = useDiscoveryState({ profileId: "history-source-test" }, () => {});
+    const results = useDiscoveryResults(state, makeDeps());
+    results.enterHistoryRound({
+      ok: true,
+      has_result: true,
+      source_run_id: "history-run",
+      platform: "boss",
+      status: "partial",
+      result: {
+        jobs: [{ job_id: "h1", platform: "boss", title: "历史岗位", verdict: "uncertain" }],
+        dropped: [],
+      },
+    } as never);
+
+    expect(state.resultRunIds.value).toEqual({ boss: "history-run", zhilian: "" });
+    expect(state.pipelineResultRunId.value).toBe("history-run");
+    expect(state.pipelineResult.value?.jobs?.[0]?._result_run_id).toBe("history-run");
+  });
+
   it("does not rewrite the job platform supplied by the Flow results API", async () => {
     const currentFlowId = ref("flow-platform-identity");
     const state = useDiscoveryState({ profileId: "flow-platform-identity-test" }, () => {});
@@ -1191,5 +1211,140 @@ describe("useDiscoveryResults 判活谓词纯度（SPEC 046 v2「状态词表」
     state.setFlowLiveWorker(true);
     expect(results.hasLiveTaskState()).toBe(true);
     state.setFlowLiveWorker(false);
+  });
+});
+
+
+describe("useDiscoveryResults Flow export and result sources", () => {
+  beforeEach(() => {
+    apiRequestMock.mockReset();
+  });
+
+  it("exports both track-owned snapshots for a merged Flow result", async () => {
+    apiRequestMock.mockResolvedValue({
+      ok: true,
+      results: {
+        flow_id: "flow-export",
+        selection: "all",
+        status: "done",
+        tracks: [
+          { platform: "boss", status: "done", result_run_id: "result-boss", jobs: [], dropped: [] },
+          { platform: "zhilian", status: "done", result_run_id: "result-zhilian", jobs: [], dropped: [] },
+        ],
+      },
+    });
+    const state = useDiscoveryState({ profileId: "flow-export-test" }, () => {});
+    const results = useDiscoveryResults(state, makeDeps(), ref("flow-export"));
+    await results.loadLatestResult();
+
+    const fetchMock = vi.fn(async () => new Response("title\n", {
+      status: 200,
+      headers: { "Content-Disposition": "attachment; filename=career_scout_jobs_all.csv" },
+    }));
+    vi.stubGlobal("fetch", fetchMock);
+    vi.stubGlobal("URL", { createObjectURL: vi.fn(() => "blob:csv"), revokeObjectURL: vi.fn() });
+
+    await results.exportResultCsv();
+
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/api/pipeline-result/export.csv?run_ids=result-boss,result-zhilian&profile_id=platform-result-test",
+      expect.anything(),
+    );
+    vi.unstubAllGlobals();
+  });
+
+  it("keeps a failed Track's screen run as its own recrawl source", async () => {
+    apiRequestMock.mockResolvedValue({
+      ok: true,
+      results: {
+        flow_id: "flow-failed-source",
+        selection: "all",
+        status: "running",
+        tracks: [
+          { platform: "boss", status: "done", result_run_id: "result-boss", jobs: [], dropped: [] },
+          {
+            platform: "zhilian", status: "failed", result_run_id: null,
+            screen_run_id: "screen-zhilian", scrape_run_id: "scrape-zhilian",
+            jobs: [{ platform_job_id: "z1", platform: "zhilian", verdict: "uncertain" }], dropped: [],
+          },
+        ],
+      },
+    });
+    const state = useDiscoveryState({ profileId: "flow-failed-source-test" }, () => {});
+    const results = useDiscoveryResults(state, makeDeps(), ref("flow-failed-source"));
+    await results.loadLatestResult();
+
+    // The track has no result snapshot, so the platform-level result source stays
+    // empty; the job itself carries the failed track's screen run for recrawl.
+    expect(state.resultRunIds.value).toEqual({ boss: "result-boss", zhilian: "" });
+    expect(state.pipelineResult.value?.jobs?.find((job) => job.platform === "zhilian")?._result_run_id)
+      .toBe("screen-zhilian");
+  });
+
+  it("reads the backend result_status instead of deriving from track.status", async () => {
+    apiRequestMock.mockResolvedValue({
+      ok: true,
+      results: {
+        flow_id: "flow-result-status",
+        selection: "all",
+        status: "done",
+        tracks: [
+          // A done Track whose result round is still partial: the UI must follow
+          // the result round, not the Track.
+          { platform: "boss", status: "done", result_status: "partial", result_run_id: "r-boss", jobs: [], dropped: [] },
+          // A failed Track with no result round: not fully complete.
+          { platform: "zhilian", status: "failed", result_status: "missing", result_run_id: null, jobs: [], dropped: [] },
+        ],
+      },
+    });
+    const state = useDiscoveryState({ profileId: "flow-result-status-test" }, () => {});
+    const results = useDiscoveryResults(state, makeDeps(), ref("flow-result-status"));
+    const fetched = await results.fetchMergedLatestResult();
+
+    expect(fetched?.platformResultStatuses).toEqual({ boss: "partial", zhilian: "missing" });
+  });
+
+  it("does not promote a missing result round to the completed 03 panel", async () => {
+    apiRequestMock.mockResolvedValue({
+      ok: true,
+      has_result: true,
+      source_run_id: "r-missing",
+      platform: "boss",
+      status: "completed",
+      result_status: "missing",
+      result: { jobs: [], dropped: [], total_kept: 0, total_dropped: 0 },
+    });
+    const state = useDiscoveryState({ profileId: "result-missing-panel" }, () => {});
+    const results = useDiscoveryResults(state, makeDeps(), ref(null));
+    await results.loadLatestResult();
+
+    expect(state.screenSnapshot.value?.status).not.toBe("completed");
+  });
+
+  it("falls back to unknown when the payload has no result_status", async () => {
+    apiRequestMock.mockResolvedValue({
+      ok: true,
+      results: {
+        flow_id: "flow-result-status-missing",
+        selection: "all",
+        status: "done",
+        tracks: [{ platform: "boss", status: "done", result_run_id: "r-boss", jobs: [], dropped: [] }],
+      },
+    });
+    const state = useDiscoveryState({ profileId: "flow-result-status-missing-test" }, () => {});
+    const results = useDiscoveryResults(state, makeDeps(), ref("flow-result-status-missing"));
+    const fetched = await results.fetchMergedLatestResult();
+
+    expect(fetched?.platformResultStatuses).toEqual({ boss: "unknown" });
+  });
+
+  it("clears the sibling result source when loading a single-platform latest result", async () => {
+    apiRequestMock.mockResolvedValue(result("zhilian", "z-latest"));
+    const state = useDiscoveryState({ profileId: "platform-result-test" }, () => {});
+    state.resultRunIds.value = { boss: "stale-boss", zhilian: "stale-zhilian" };
+    const results = useDiscoveryResults(state, makeDeps(), ref(null));
+    await results.loadLatestResult();
+
+    expect(state.resultRunIds.value).toEqual({ boss: "", zhilian: "z-latest" });
   });
 });

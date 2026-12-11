@@ -716,6 +716,69 @@ class RetryHttpRouteTests(_Fixture):
         new_run = self.store.get_screening_run(boss["scrape_run_id"])
         self.assertEqual(new_run["execution_params"]["retry_of_run_id"], old_run)
 
+    def test_retry_preserves_frozen_pages_and_conditions_from_the_snapshot(self):
+        """SC-008: a new snapshot with pages=10 must never fall back to 3."""
+        import json
+        import threading
+        flow = self.make_flow()
+        track, old_run = self.seed_failed_track(flow, "boss")
+        with self.store._connection() as conn:
+            conn.execute(
+                "UPDATE flow_tracks SET submission_snapshot_json = ? WHERE id = ?",
+                (
+                    json.dumps({
+                        "script_params": {
+                            "keyword": "python", "city": ["上海"], "pages": 10,
+                            "filters": {"salary": ["406"]},
+                        },
+                        "scope_digest": "",
+                    }, ensure_ascii=False),
+                    track["id"],
+                ),
+            )
+        self.store.select_mode("stable", task_size="small")
+        client, ctx = self._client()
+        submitted = []
+        ctx.run_pipeline_task = lambda *a, **k: None
+        ctx.platform_executor = SimpleNamespace(
+            submit=lambda platform, fn, *args, **kwargs: submitted.append(
+                (platform, fn, args, kwargs)
+            ) or object(),
+        )
+        ctx.register_pipeline_task = lambda task_id, kind: {
+            "kind": kind, "status": "queued", "progress": {}, "logs": [], "result": None,
+            "error": "", "started_at": 0, "finished_at": None,
+            "stop_event": threading.Event(),
+        }
+        ctx.lock = threading.RLock()
+        ctx.write_run = lambda *a, **k: None
+        ctx.app = SimpleNamespace(config={"BROWSER_ACCOUNTS_PATH": ""})
+        ctx.account_for_run = lambda: ""
+        service = ctx.flow_service
+        service.operation_context = ctx
+
+        current = next(t for t in self.store.get_flow(flow["id"], profile_id="p1")["tracks"]
+                       if t["id"] == track["id"])
+        response = client.post(
+            f"/api/flows/{flow['id']}/tracks/boss/retry",
+            json={
+                "profile_id": "p1",
+                "expected_run_id": old_run,
+                "expected_updated_at": current["updated_at"],
+            },
+        )
+        self.assertEqual(response.status_code, 200, response.get_json())
+        boss = next(t for t in response.get_json()["flow"]["tracks"] if t["platform"] == "boss")
+        new_run = self.store.get_screening_run(boss["scrape_run_id"])
+        params = new_run["execution_params"]["script_params"]
+        self.assertEqual(params["pages"], 10)
+        self.assertEqual(params["keyword"], "python")
+        self.assertEqual(params["city"], ["上海"])
+        self.assertEqual(params["filters"], {"salary": ["406"]})
+        # Only this Track was resubmitted; the sibling is untouched.
+        zhilian = next(t for t in response.get_json()["flow"]["tracks"] if t["platform"] == "zhilian")
+        self.assertNotEqual(zhilian["status"], "running")
+
     def test_retry_route_stale_version_conflicts(self):
         flow = self.make_flow()
         track, old_run = self.seed_failed_track(flow, "boss")

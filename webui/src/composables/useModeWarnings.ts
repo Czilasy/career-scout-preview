@@ -11,11 +11,15 @@ import type { ExecutionSelection, FrozenSearchScope } from "../types";
 export function useModeWarnings(
   executionSelection: Ref<ExecutionSelection>,
   scopePreview: Ref<FrozenSearchScope | null>,
+  // B096 V3 SC-011：「全部」模式传两轨合计页数；单平台保持读当前槽位。
+  parallelTotalPages?: Ref<number>,
 ) {
   const extremeWarning = computed(() => executionSelection.value === "extreme");
-  const largeTaskWarning = computed(() => Boolean(
-    scopePreview.value?.planned_pages && scopePreview.value.planned_pages > 30,
-  ));
+  const plannedPages = computed(() => {
+    if (parallelTotalPages && parallelTotalPages.value > 0) return parallelTotalPages.value;
+    return scopePreview.value?.planned_pages ?? 0;
+  });
+  const largeTaskWarning = computed(() => Boolean(plannedPages.value && plannedPages.value > 30));
   const modeWarnings = computed(() => {
     const list: string[] = [];
     if (extremeWarning.value) list.push("有概率限流");

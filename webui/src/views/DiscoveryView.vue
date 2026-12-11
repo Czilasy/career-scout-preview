@@ -81,7 +81,11 @@ const emit = defineEmits<{
   "island-notice": [payload: { id: string; title: string; detail?: string; target?: "results" | "task" }];
 }>();
 const state = useDiscoveryState(props, emit);
-const parallelFlow = useDiscoveryParallelFlow({ profileId: () => props.profileId, onActionError: (message) => { notify(message, "error"); } });
+const parallelFlow = useDiscoveryParallelFlow({
+  profileId: () => props.profileId,
+  onActionError: (message) => { notify(message, "error"); },
+  onScopePreview: (platform, preview) => state.setScopePreviewFor(platform, preview),
+});
 const parallelMode = ref(true);
 const {
   WORKFLOW_STATE_VERSION,
@@ -175,6 +179,8 @@ const {
   advancedBusy,
   executionSelection,
   scopePreview,
+  scopePreviewByPlatform,
+  scopePreviewTotalPages,
   scopePreviewBusy,
   scopePreviewReqId,
   advancedSettings,
@@ -211,6 +217,7 @@ const {
   hasRenderableResult,
   groups,
   uncertainByPlatform,
+  recrawlableUncertainCount,
   resultTabs,
   currentJobs,
   currentEmptyMessage,
@@ -440,7 +447,8 @@ const {
   abandonRound,
   maybeAutoStartNewRound,
 } = flowCoordinator;
-const modeWarnings = useModeWarnings(executionSelection, scopePreview);
+const parallelPlannedPages = computed(() => parallelMode.value ? scopePreviewTotalPages.value : 0);
+const modeWarnings = useModeWarnings(executionSelection, scopePreview, parallelPlannedPages);
 const searchPackages = useSearchPackages({ keywords, selectedKeywords, customKeyword, cityText, customCity, profileSummary, profileFacts, conditionSnapshot, analysisReady }, { persistDraft: () => { state.saveSearchDraftFor(draftPlatform.value); if (conditionSnapshot.value) parallelFlow.restoreConditionSnapshot(conditionSnapshot.value); }, prepareSnapshot: () => { conditionSnapshot.value = parallelFlow.createConditionSnapshot(); }, restoreDraft: () => state.saveSearchDraftFor(draftPlatform.value), restoreConditions: (snapshot) => { if (snapshot) parallelFlow.restoreConditionSnapshot(snapshot); else parallelFlow.resetConditionState(); }, restoreStep: () => state.navigateStep("upload", { source: "system" }), enterSearchStep: () => { skipAvailabilityPrecheckForPackageRestore(); enterSearchStep(); }, notify }, { profileId: () => props.profileId, roundKey: () => sceneIdentity.value.runEpoch, analysisKey: () => state.resumeAnalysisPhase.value, fileKey: () => selectedFile.value ? `${selectedFile.value.name}:${selectedFile.value.size}:${selectedFile.value.lastModified}` : "" });
 
 // 结果已可渲染的判定在 useDiscoveryState（hasRenderableResult），页面只绑定。
@@ -586,7 +594,7 @@ watch(restoredTaskHint, (value) => {
         :aria-selected="platform === 'all' ? parallelMode : !parallelMode && viewPlatform === platform"
         :class="['platform-segment-btn', { active: platform === 'all' ? parallelMode : !parallelMode && viewPlatform === platform }]"
         :data-testid="`platform-segment-${platform}`"
-        :disabled="scopeLocked && !parallelFlow.hasUnfinishedRound.value"
+        :disabled="scopeLocked"
         :title="scopeLockReason || undefined"
         @click="selectParallelMode(platform)"
       >{{ platform === 'all' ? '全部' : platformLabel(platform) }}</button>
@@ -996,8 +1004,8 @@ watch(restoredTaskHint, (value) => {
         }"
       >
         <PendingRecrawlCapsule
-          v-if="!historyMode && resultLoaded && !isScrapedOnly"
-          :count="groups.uncertain.length"
+          v-if="!historyMode && resultLoaded && !isScrapedOnly && recrawlableUncertainCount > 0"
+          :count="recrawlableUncertainCount"
           :busy="recrawlBusy || Boolean(recrawlSnapshot && (recrawlSnapshot.status === 'running' || recrawlSnapshot.status === 'queued'))"
           :dismissed="recrawlCapsuleDismissed"
           :result-epoch="resultEpoch"
@@ -1062,7 +1070,7 @@ watch(restoredTaskHint, (value) => {
           <template #heading-actions>
              <button
                type="button"
-              v-if="activeCategory === 'uncertain' && groups.uncertain.length > 0 && !isScrapedOnly && (historyMode || resultLoaded)"
+              v-if="activeCategory === 'uncertain' && recrawlableUncertainCount > 0 && !isScrapedOnly && (historyMode || resultLoaded)"
               class="button secondary small pending-recrawl-heading-action"
               data-testid="pending-recrawl-heading"
               :disabled="Boolean(roundFlow.busyAction) || recrawlBusy || Boolean(recrawlSnapshot && (recrawlSnapshot.status === 'running' || recrawlSnapshot.status === 'queued'))"
@@ -1070,7 +1078,7 @@ watch(restoredTaskHint, (value) => {
             >
               <LoaderCircle v-if="Boolean(roundFlow.busyAction) || recrawlBusy" class="spin" :size="15" aria-hidden="true" />
               <RotateCcw v-else :size="15" aria-hidden="true" />
-              全部重抓（{{ groups.uncertain.length }}）
+              全部重抓（{{ recrawlableUncertainCount }}）
             </button>
           </template>
           <template #actions="{ job }">

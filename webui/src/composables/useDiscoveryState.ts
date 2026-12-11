@@ -73,6 +73,7 @@ import { useLocationDraft } from "../composables/useLocationDraft";
 import { useSearchDraftSlots } from "../composables/useSearchDraftSlots";
 import { setHistoryProfile, useResultHistory } from "../composables/resultHistory";
 import { reachableStep } from "./useIslandNavigation";
+import { resetResultRunIds } from "./discoveryResultSource";
 
 // ---------------------------------------------------------------------------
 // 036 B088：胶囊点击导航信号（App.vue 经 DynamicIsland 派发，本域消费）。
@@ -648,6 +649,14 @@ function setScopePreviewFor(platform: Platform, value: FrozenSearchScope | null)
   scopePreviewByPlatform.value[platform] = value ?? null;
 }
 
+// B096 V3 SC-011：「全部」模式的规模提示必须覆盖两条轨。单平台仍读当前
+// 草稿平台槽位；「全部」由调用方传入两轨合计，这里只提供合计值。
+const scopePreviewTotalPages = computed<number>(() => {
+  const boss = scopePreviewByPlatform.value.boss?.planned_pages ?? 0;
+  const zhilian = scopePreviewByPlatform.value.zhilian?.planned_pages ?? 0;
+  return Number(boss) + Number(zhilian);
+});
+
 // ---------------------------------------------------------------------------
 // Spec041 后续（用户拍板 2026-09-13）：第 2 页输入"一份、两平台共用、一直在"。
 //
@@ -1203,6 +1212,15 @@ const uncertainByPlatform = computed(() => {
   };
 });
 
+// B096 V3 SC-007：只有带真实结果轮的待确认岗位才提供「全部重抓」。历史存量
+// 失败轨（只有 screen_run_id、无结果轮）只读展示，不出重抓入口。
+const recrawlableUncertainCount = computed(() => groups.value.uncertain.filter((job) => {
+  const platform = job.platform;
+  if (platform !== "boss" && platform !== "zhilian") return false;
+  const owner = String(job._result_run_id || "");
+  return Boolean(owner) && owner === String(resultRunIds.value[platform] || "");
+}).length);
+
 
 const resultTabs = computed(() => {
   if (isScrapedOnly.value) {
@@ -1316,7 +1334,7 @@ function resetForProfileSwitch(this: NavigationOwner | undefined): void {
   pipelineResult.value = null;
   pipelineResultRunId.value = "";
   resultPlatformFilter.value = "all";
-  resultRunIds.value = { boss: "", zhilian: "" };
+  resetResultRunIds(resultRunIds.value);
   resultEpoch.value += 1;
   historyRound.value = null;
   returningFromHistory.value = false;
@@ -1735,6 +1753,8 @@ return {
   advancedBusy,
   executionSelection,
   scopePreview,
+  scopePreviewByPlatform,
+  scopePreviewTotalPages,
   scopePreviewBusy,
   scopePreviewReqId,
   advancedSettings,
@@ -1773,6 +1793,7 @@ return {
   hasRenderableResult,
   groups,
   uncertainByPlatform,
+  recrawlableUncertainCount,
   resultTabs,
   currentJobs,
   currentEmptyMessage,
@@ -2058,10 +2079,13 @@ export interface MergedLatestResult {
       scrape_task_id?: string;
       round_context?: Partial<RoundContext> | null;
       integrity?: IntegritySnapshot | null;
+      /** B096 V3：后端唯一派生的结果轮完成度。 */
+      result_status?: string;
     };
   };
   /** 025 B078：各平台最新轮状态（供完成态判定；无该平台轮则缺省）。 */
   platformStatuses?: Partial<Record<"boss" | "zhilian", string>>;
+  platformResultStatuses?: Partial<Record<"boss" | "zhilian", string>>;
   /**
    * B096 返修：这一轮牵到的全部任务线（抓取线 + AI/结果线）。合并结果一个轮次
    * 挂两条平台线，恢复时的面板计数必须按全部任务线汇总；缺省表示单线结果，

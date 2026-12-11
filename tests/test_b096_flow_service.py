@@ -218,6 +218,47 @@ class B096FlowServiceTests(unittest.TestCase):
         self.assertEqual((boss["status"], boss["stage"]), ("done", "complete"))
         self.assertEqual(zhilian["status"], "queued")
 
+    def test_mark_result_ready_keeps_a_failed_track_failed_and_binds_its_result(self):
+        service = FlowService(self.store, platform_enabled=lambda _p: True)
+        flow = self.store.create_flow(
+            profile_id=self.profile_id,
+            selection="all",
+            start_key="failed-track-result",
+            confirmed_filters={"boss": {}, "zhilian": {}},
+        )
+        self.store.update_flow_track(
+            flow["id"], "boss", profile_id=self.profile_id,
+            status="failed", stage="ai", error_code="flow_result_incomplete",
+            reason="AI 筛选未完成",
+        )
+        result_run = self.store.save_pipeline_result(
+            {
+                "platform": "boss",
+                "jobs": [{"platform_job_id": "boss-1", "title": "t", "verdict": "match"}],
+                "dropped": [], "total_scraped": 1,
+            },
+            {"platform": "boss"},
+            profile_id=self.profile_id,
+            execution_params={"platform": "boss", "flow_id": flow["id"]},
+        )
+
+        updated = service.mark_result_ready(
+            flow_id=flow["id"], platform="boss", profile_id=self.profile_id,
+            result_run_id=result_run,
+        )
+
+        boss = next(item for item in updated["tracks"] if item["platform"] == "boss")
+        zhilian = next(item for item in updated["tracks"] if item["platform"] == "zhilian")
+        self.assertEqual(boss["status"], "failed")
+        self.assertEqual(boss["result_run_id"], result_run)
+        self.assertEqual(zhilian["status"], "queued")
+        projection = self.store.get_flow_results(flow["id"], profile_id=self.profile_id)
+        boss_projection = next(
+            item for item in projection["tracks"] if item["platform"] == "boss"
+        )
+        self.assertEqual(boss_projection["result_status"], "done")
+        self.assertEqual(len(boss_projection["jobs"]), 1)
+
     def test_all_flow_submits_platform_callbacks_concurrently(self):
         self.capacity = PlatformExecutionCapacity()
         barrier = threading.Barrier(2)

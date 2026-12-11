@@ -507,13 +507,38 @@ class FlowService:
         return self.store.get_flow(flow_id, profile_id=profile_id)
 
     def mark_result_ready(self, *, flow_id, platform, profile_id, result_run_id):
-        """Publish one Track's result snapshot without touching its sibling."""
-        updated = self.store.complete_flow_track(
-            flow_id,
-            platform,
-            profile_id=profile_id,
-            result_run_id=result_run_id,
+        """Publish one Track result snapshot without touching its sibling.
+
+        A successful Track becomes done; a failed Track keeps failed and
+        only gains result_run_id so its persisted jobs stay visible.
+        """
+        flow = self.store.get_flow(flow_id, profile_id=profile_id)
+        track = next(
+            (item for item in flow.get("tracks", []) if item["platform"] == platform),
+            None,
         )
+        if track is None:
+            raise KeyError(f"{flow_id}:{platform}")
+        if str(track.get("status") or "") == "failed":
+            try:
+                updated = self.store.bind_flow_track_result_preserving_status(
+                    flow_id,
+                    platform,
+                    profile_id=profile_id,
+                    result_run_id=result_run_id,
+                )
+            except ValueError as exc:
+                # A failed Track can only publish a real result snapshot; any
+                # other source is a conflict with the durable round, not a
+                # missing Flow.
+                raise FlowConflictError(str(exc)) from exc
+        else:
+            updated = self.store.complete_flow_track(
+                flow_id,
+                platform,
+                profile_id=profile_id,
+                result_run_id=result_run_id,
+            )
         self._record_track_event(
             flow_id, platform, updated, "flow_track_result_ready", {"stage": "complete"},
         )

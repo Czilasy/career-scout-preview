@@ -223,20 +223,47 @@ class B096FinalWorkerReviewTests(unittest.TestCase):
         track = self.store.get_flow(flow["id"], profile_id=self.profile_id)["tracks"][0]
         self.assertEqual(track["status"], "failed")
 
-    def test_unverifiable_ai_does_not_publish_screened_result(self):
+    def test_unverifiable_ai_publishes_reviewable_result_instead_of_failing_track(self):
         ctx, flow, scrape_id, ai_id = self._context(jobs=[{"job_id": "job-1"}], integrity="unverifiable")
         stage_patch, whitebox_patch, ai_patch = self._patch_worker_stages(integrity="unverifiable")
+        with stage_patch, whitebox_patch, ai_patch:
+            run_ai_screen_task(ctx, ai_id, {}, "profile", scrape_id)
+        track = self.store.get_flow(flow["id"], profile_id=self.profile_id)["tracks"][0]
+        self.assertEqual(track["status"], "done")
+        self.assertTrue(track["result_run_id"])
+        result = self.store.load_latest_pipeline_result(track["result_run_id"])
+        self.assertIsNotNone(result)
+        self.assertTrue(result["result"]["jobs"])
+
+    def test_failed_ai_with_jobs_saves_result_round_but_keeps_track_failed(self):
+        ctx, flow, scrape_id, ai_id = self._context(jobs=[{"job_id": "job-1"}], integrity="failed")
+        stage_patch, whitebox_patch, ai_patch = self._patch_worker_stages(integrity="failed")
+        with stage_patch, whitebox_patch, ai_patch:
+            run_ai_screen_task(ctx, ai_id, {}, "profile", scrape_id)
+        track = self.store.get_flow(flow["id"], profile_id=self.profile_id)["tracks"][0]
+        # B-04 / SC-004: the failure fact stays on the Track, the judged jobs stay
+        # publishable through the bound result round.
+        self.assertEqual(track["status"], "failed")
+        self.assertTrue(track["result_run_id"])
+        saved = self.store.load_latest_pipeline_result(track["result_run_id"])
+        self.assertIsNotNone(saved)
+        self.assertTrue(saved["result"]["jobs"])
+        projection = self.store.get_flow_results(flow["id"], profile_id=self.profile_id)
+        boss = next(item for item in projection["tracks"] if item["platform"] == "boss")
+        self.assertEqual(boss["result_status"], "partial")
+        self.assertEqual(boss["message"], "")
+
+    def test_failed_ai_with_zero_jobs_uses_flow_result_empty(self):
+        ctx, flow, scrape_id, ai_id = self._context(jobs=[{"job_id": "job-1"}], integrity="failed")
+        stage_patch, whitebox_patch, ai_patch = self._patch_worker_stages(integrity="failed")
         with stage_patch, whitebox_patch, ai_patch, mock.patch(
-            "webui.result_rounds.save_finished_round", return_value="snapshot-uncertain",
-        ) as save_round, mock.patch.object(
-            ctx.flow_service, "mark_result_ready",
-        ) as mark_ready:
+            "webui.result_rounds.save_finished_round", return_value=None,
+        ):
             run_ai_screen_task(ctx, ai_id, {}, "profile", scrape_id)
         track = self.store.get_flow(flow["id"], profile_id=self.profile_id)["tracks"][0]
         self.assertEqual(track["status"], "failed")
         self.assertIsNone(track["result_run_id"])
-        mark_ready.assert_not_called()
-        save_round.assert_not_called()
+        self.assertEqual(track["error_code"], "flow_result_empty")
 
     def test_scrape_double_closure_failure_is_observable(self):
         class Marker:

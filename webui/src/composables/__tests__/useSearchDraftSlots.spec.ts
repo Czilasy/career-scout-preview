@@ -7,7 +7,7 @@
 // 注意：第 3 页筛选草稿与区县/商圈草稿仍按平台各存各的（区县码各平台不同，不能通用）。
 import { nextTick } from "vue";
 import type { ScopePreviewRequest } from "../../types";
-import { apiRequest, settingsApi } from "../../api";
+import { apiRequest } from "../../api";
 import type { SearchNeeds } from "../discoveryDeps";
 import { useDiscoverySearch } from "../useDiscoverySearch";
 import { useDiscoveryState } from "../useDiscoveryState";
@@ -22,7 +22,6 @@ vi.mock("../../api", () => ({
   apiRequest: vi.fn(async () => ({})),
   errorMessage: (_error: unknown, fallback: string) => fallback,
   settingsApi: {
-    previewScope: vi.fn(),
     selectMode: vi.fn(),
     getAdvancedSettings: vi.fn(),
     saveCustom: vi.fn(),
@@ -30,8 +29,17 @@ vi.mock("../../api", () => ({
   userFacingMessage: (_error: unknown, fallback: string) => fallback,
 }));
 
-const previewScopeMock = settingsApi.previewScope as unknown as ReturnType<typeof vi.fn>;
 const apiRequestMock = apiRequest as unknown as ReturnType<typeof vi.fn>;
+// B096 V3: /api/search-scope/preview now goes through the shared submission
+// layer, so tests drive it through apiRequest instead of settingsApi.
+const previewScopeMock = vi.fn();
+function routePreviewThroughApiRequest(): void {
+  apiRequestMock.mockImplementation(async (url: string, init?: { json?: unknown }) => (
+    url === "/api/search-scope/preview"
+      ? previewScopeMock(init?.json)
+      : {}
+  ));
+}
 
 function makeProfileId(): string {
   return `draft-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
@@ -68,6 +76,7 @@ describe("搜索输入一份、两平台共用（Spec041 返工）", () => {
     setPage2DraftRemoteEnabled(false);
     apiRequestMock.mockReset();
     apiRequestMock.mockResolvedValue({});
+    routePreviewThroughApiRequest();
     previewScopeMock.mockReset();
     previewScopeMock.mockResolvedValue({
       ok: true,

@@ -705,6 +705,19 @@ describe("useDiscoveryState 统一导航守卫", () => {
 // 平台切换被禁用时的提示必须说真话：之前不分原因一律写「任务进行中，平台已锁定」，
 // 流程早已终态、什么都没在跑，顶部平台切换仍被锁着（因为已在第 3/4 步或在看历史轮），
 // 用户被告知有一个并不存在的任务。锁定本身不放宽，只把原因写对。
+describe("useDiscoveryState 双轨规模合计（SC-011）", () => {
+  it("scopePreviewTotalPages 取两轨 planned_pages 合计，缺一轨只算已有", () => {
+    const state = useDiscoveryState({ profileId: "profile-preview-total" }, () => {});
+    expect(state.scopePreviewTotalPages.value).toBe(0);
+    state.setScopePreviewFor("boss", { scope_digest: "sha256:b", planned_pages: 20 } as never);
+    expect(state.scopePreviewTotalPages.value).toBe(20);
+    state.setScopePreviewFor("zhilian", { scope_digest: "sha256:z", planned_pages: 15 } as never);
+    expect(state.scopePreviewTotalPages.value).toBe(35);
+    state.setScopePreviewFor("boss", null);
+    expect(state.scopePreviewTotalPages.value).toBe(15);
+  });
+});
+
 describe("useDiscoveryState.scopeLockReason（禁用原因如实说明）", () => {
   type ReasonState = ReturnType<typeof useDiscoveryState> & {
     setFlowActive: (active: boolean) => void;
