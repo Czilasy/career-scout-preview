@@ -11,6 +11,9 @@ jobs:
     steps:
       - name: 检出代码
         uses: actions/checkout@v4
+        with:
+          # 历史边界守卫测试要 git show/git diff 旧提交，浅克隆会直接报 128。
+          fetch-depth: 0
 
       - name: 安装 Python
         uses: actions/setup-python@v5
@@ -57,6 +60,9 @@ jobs:
     steps:
       - name: 检出代码
         uses: actions/checkout@v4
+        with:
+          # 历史边界守卫测试要 git show/git diff 旧提交，浅克隆会直接报 128。
+          fetch-depth: 0
 
       - name: 安装 Python
         uses: actions/setup-python@v5
