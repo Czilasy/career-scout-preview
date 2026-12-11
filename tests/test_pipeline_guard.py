@@ -310,11 +310,29 @@ class PipelineGuardCoreTests(unittest.TestCase):
             run = store.get_whitebox_run("scrape", "task-1")
             facts = store.list_whitebox_events(run["id"])
             self.assertTrue(facts, "guard 的卡死/重试事件必须真实写入白箱")
-            for fact in facts:
+            primary = [
+                fact for fact in facts
+                if str(fact.get("origin") or "") != "late_callback"
+            ]
+            late = [
+                fact for fact in facts
+                if str(fact.get("origin") or "") == "late_callback"
+            ]
+            self.assertTrue(primary, "正常投影的卡死/重试事件必须可定位到任务、阶段、单元和尝试")
+            for fact in primary:
                 self.assertEqual(fact["stage"], "jd_detail")
                 self.assertEqual(fact["unit_key"], "detail-batch")
                 self.assertGreaterEqual(fact["attempt_no"], 1)
                 self.assertEqual(json.loads(fact["payload_json"])["task_id"], "task-1")
+            # 047 US5：白箱已终结或已有更新尝试后到达的事实，只能落
+            # late_callback 诊断，不得冒充业务单元投影。慢机上 guard 兜底
+            # 会先收尾白箱，随后的重试事实会走这条路径，属既定口径。
+            for fact in late:
+                self.assertEqual(fact["event_type"], "late_callback")
+                self.assertNotEqual(fact["stage"], "jd_detail")
+                payload = json.loads(fact["payload_json"])
+                self.assertIn("original_event_type", payload)
+                self.assertTrue(str(payload.get("reason") or "").strip())
 
 
 class FetchJobDetailsGuardTests(unittest.TestCase):

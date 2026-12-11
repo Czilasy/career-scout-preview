@@ -10,6 +10,7 @@
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 # 确保项目根在 sys.path 前面，避免 site-packages 的 packaging 包遮蔽
 _PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -472,10 +473,26 @@ class DesktopInteractionApiTests(unittest.TestCase):
             self.assertFalse(hasattr(api, name))
 
     def test_fallback_normal_rect_uses_default_size(self):
-        """无记忆时的还原回退 = 默认普通尺寸（否则拖标题带会去移动最大化窗口）。"""
-        rect = window_interaction._fallback_normal_rect(0)
+        """无记忆时的还原回退 = 默认普通尺寸（否则拖标题带会去移动最大化窗口）。
+
+        尺寸上限是「当前显示器工作区」：小屏或 CI 虚拟屏会被钳制。这里注入
+        一块足够大的工作区，验证与具体显示器无关的默认尺寸契约。
+        """
+        with mock.patch.object(
+            window_interaction, "resolve_workarea", return_value=(0, 0, 1920, 1080),
+        ):
+            rect = window_interaction._fallback_normal_rect(0)
         self.assertIsNotNone(rect)
         self.assertEqual((rect[0], rect[1]), (1400, 800))
+
+    def test_fallback_normal_rect_is_clamped_to_small_workarea(self):
+        """工作区小于默认尺寸时，回退矩形必须被钳进工作区（CI 虚拟屏即此形态）。"""
+        with mock.patch.object(
+            window_interaction, "resolve_workarea", return_value=(0, 0, 1024, 720),
+        ):
+            rect = window_interaction._fallback_normal_rect(0)
+        self.assertIsNotNone(rect)
+        self.assertEqual((rect[0], rect[1]), (1024, 720))
 
 
 @unittest.skipUnless(sys.platform == "win32", "窗口适配器为 Windows 专属")
